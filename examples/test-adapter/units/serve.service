@@ -1,0 +1,17 @@
+[Unit]
+Description=sos-adapter test adapter @INSTANCE@: the daemon
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=sos-@INSTANCE@
+StateDirectory=@STATE@
+EnvironmentFile=@CONFIG@
+ExecStart=@RELEASE@/bin/sos-echo --serve
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

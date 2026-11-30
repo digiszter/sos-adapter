@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""A systemctl for the tests: unit states in $FAKE_SYSTEMD_STATE (JSON), every call logged to $FAKE_SYSTEMD_LOG.
+
+A oneshot service never stays active; a test makes one "activating" until a time (a running collection) by writing
+{"units": {"<unit>": {"active": "activating", "until": <epoch>}}}. A simple service whose program has `BROKEN = True`
+fails right after its start, as a broken release would.
+"""
+
+import json
+import os
+import sys
+import time
+
+STATE = os.environ["FAKE_SYSTEMD_STATE"]
+ROOT = os.environ.get("SOS_ADAPTER_ROOT", "")
+UNITS = os.path.join(ROOT, "etc", "systemd", "system")
+
+
+def load():
+    if os.path.exists(STATE):
+        with open(STATE) as handle:
+            return json.load(handle)
+    return {"units": {}, "reloads": 0}
+
+
+def save(state):
+    with open(STATE + ".tmp", "w") as handle:
+        json.dump(state, handle, indent=1, sort_keys=True)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def unit_text(unit):
+    path = os.path.join(UNITS, unit)
+    return open(path).read() if os.path.exists(path) else None
+
+
+def start(state, unit):
+    text = unit_text(unit)
+    if text is None:
+        print("Unit %s not found." % unit, file=sys.stderr)
+        return 5
+    entry = state["units"].setdefault(unit, {"enabled": False, "active": "inactive"})
+    if unit.endswith(".timer"):
+        entry["active"] = "active"
+        return 0
+    lines = [l.strip() for l in text.splitlines()]
+    if "Type=oneshot" in lines:
+        entry["active"] = "inactive"
+        return 0
+    program = [l.split("=", 1)[1].split()[0] for l in lines if l.startswith("ExecStart=")][0]
+    program = os.path.join(ROOT, program.lstrip("/")) if ROOT else program
+    if os.path.exists(program) and "BROKEN = True" in open(program).read():
+        entry["active"] = "failed"
+        return 0          # a simple service's start succeeds; the process dies afterwards
+    entry["active"] = "active"
+    return 0
+
+
+def main(argv):
+    with open(os.environ["FAKE_SYSTEMD_LOG"], "a") as log:
+        log.write(" ".join(argv) + "\n")
+    state = load()
+    verb, args = argv[0], argv[1:]
+    if verb == "daemon-reload":
+        state["reloads"] = state.get("reloads", 0) + 1
+        save(state)
+        return 0
+    if verb in ("is-enabled", "is-active"):
+        entry = state["units"].get(args[0])
+        if entry and entry.get("active") == "activating" and time.time() >= entry.get("until", 0):
+            entry["active"] = "inactive"
+            entry.pop("until", None)
+            save(state)
+        if verb == "is-enabled":
+            if unit_text(args[0]) is None:
+                print("not-found")
+                return 1
+            enabled = bool(entry and entry.get("enabled"))
+            print("enabled" if enabled else "disabled")
+            return 0 if enabled else 1
+        active = entry.get("active", "inactive") if entry else "inactive"
+        print(active)
+        return 0 if active == "active" else 3
+    now = "--now" in args
+    units = [a for a in args if not a.startswith("--")]
+    code = 0
+    for unit in units:
+        if verb in ("enable", "disable"):
+            if unit_text(unit) is None:
+                print("Unit %s not found." % unit, file=sys.stderr)
+                return 1
+            state["units"].setdefault(unit, {"enabled": False, "active": "inactive"})["enabled"] = verb == "enable"
+            if now and verb == "enable":
+                code = code or start(state, unit)
+            elif now:
+                state["units"][unit]["active"] = "inactive"
+        elif verb == "start":
+            code = code or start(state, unit)
+        elif verb == "stop":
+            entry = state["units"].get(unit)
+            if entry:
+                entry["active"] = "inactive"
+                entry.pop("until", None)
+        else:
+            print("fake-systemctl: unsupported %s" % verb, file=sys.stderr)
+            return 1
+    save(state)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

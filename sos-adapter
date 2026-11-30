@@ -1,0 +1,1933 @@
+#!/usr/bin/env python3
+"""sos-adapter: the local operator CLI of School OS's external adapters (README.md).
+
+One host runs what its deployment manifest (hosts/<host>.yaml of the institution's deployment repository) pins: this
+CLI's own release and every adapter instance, each by version and package digest. The CLI downloads a pinned release,
+checks its signature (SSH, the host's own trust anchor) and digest, unpacks it without trusting the archive, checks the
+package manifest (adapter.yaml) and installs it declaratively: files, systemd units, the settings file once. It never
+runs a script of the package as root. A version switch stops the units in a controlled way, keeps the former version
+for a rollback and puts the units back as they were; a failed switch rolls back by itself when the persistent state
+allows it. Settings, tokens and state are never deleted.
+
+    sos-adapter list
+    sos-adapter <instance> install | status | logs | validate | update check | update plan | update apply
+                           | rollback | uninstall
+    sos-adapter self install --host HOST --deployment FILE [--from DIR] | status | update check | update plan
+                     | update apply | rollback
+    sos-adapter manifest validate FILE...
+    sos-adapter --version
+
+Python 3.8 or later, OpenSSH 8.2 or later (ssh-keygen -Y verify), systemd. Only the standard library.
+"""
+
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+
+VERSION = "0.1.0"
+ADAPTER_SCHEMA = "sos-adapter/adapter/v1"
+DEPLOYMENT_SCHEMA = "sos-adapter/deployment/v1"
+SCHEMA_FILES = {ADAPTER_SCHEMA: "adapter-v1.schema.json", DEPLOYMENT_SCHEMA: "deployment-v1.schema.json"}
+RECORD_VERSION = 1
+CLI_REPOSITORY = "digiszter/sos-adapter"
+PLACEHOLDERS = ("@INSTANCE@", "@RELEASE@", "@CONFIG@", "@STATE@", "@BINDING@")
+RESERVED = ("list", "self", "manifest", "help")
+EXIT_PENDING = 3                     # update check: the installed version is not the pinned one
+MAX_MANIFEST = 64 * 1024
+MAX_JSON = 4 * 1024 * 1024
+MAX_SMALL = 64 * 1024
+MAX_ARCHIVE = 100 * 1024 * 1024
+MAX_MEMBER = 50 * 1024 * 1024
+MAX_UNPACKED = 200 * 1024 * 1024
+MAX_MEMBERS = 2000
+CHECK_TIMEOUT = 30
+VERIFY_WAIT = float(os.environ.get("SOS_ADAPTER_VERIFY_WAIT", "3"))
+POLL = 0.5
+
+
+class Refused(Exception):
+    """A refusal: the message says why, nothing was changed unless it says otherwise."""
+
+
+def say(*parts):
+    print(" ".join(str(p) for p in parts), flush=True)
+
+
+# --- A strict YAML subset ---------------------------------------------------------------------------------------------
+# The manifests are small and versioned: block mappings and sequences, plain or quoted scalars, flow lists of scalars,
+# comments. Anything else (anchors, tags, multi-line scalars, flow mappings, tabs, duplicate keys) is refused, and so
+# is a plain scalar that another YAML parser would read differently (yes/no, 1.5, 0755, a date): quote it.
+
+class YamlError(ValueError):
+    pass
+
+
+_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:[ ]+(.*))?$")
+_INT = re.compile(r"^-?(0|[1-9][0-9]*)$")
+_AMBIGUOUS = re.compile(
+    r"^(?:[-+]?(?:[0-9][0-9_]*)?\.[0-9_]*(?:[eE][-+]?[0-9]+)?|[-+]?[0-9]+[eE][-+]?[0-9]+|[-+]?\.(?:inf|Inf|INF|nan|NaN|NAN)"
+    r"|0[0-9]+|0[xXoObB][0-9A-Fa-f_]+|\+[0-9]+|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}.*|[0-9]+(?::[0-5]?[0-9])+"
+    r"|(?i:y|n|yes|no|on|off|true|false|null|~)|<<|=)$")
+
+
+def yaml_load(text):
+    if len(text) > MAX_MANIFEST:
+        raise YamlError("larger than %d bytes" % MAX_MANIFEST)
+    lines = []
+    for number, raw in enumerate(text.split("\n"), 1):
+        if "\t" in raw:
+            raise YamlError("line %d: a tab" % number)
+        if raw.rstrip() != raw.rstrip(" ") or "\r" in raw:
+            raise YamlError("line %d: a control character" % number)
+        body = raw.rstrip(" ")
+        stripped = body.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if number == 1 and stripped == "---":
+            continue
+        if stripped in ("---", "...") or stripped.startswith(("%", "--- ")):
+            raise YamlError("line %d: one document only" % number)
+        lines.append([number, len(body) - len(stripped), stripped])
+    if not lines:
+        raise YamlError("empty")
+    value, index = _block(lines, 0, lines[0][1], 0)
+    if index != len(lines):
+        raise YamlError("line %d: unexpected indentation" % lines[index][0])
+    return value
+
+
+def _is_item(content):
+    return content == "-" or content.startswith("- ")
+
+
+def _block(lines, index, indent, depth):
+    if depth > 8:
+        raise YamlError("line %d: nested too deep" % lines[index][0])
+    if _is_item(lines[index][2]):
+        return _sequence(lines, index, indent, depth)
+    return _mapping(lines, index, indent, depth)
+
+
+def _mapping(lines, index, indent, depth):
+    out = {}
+    while index < len(lines) and lines[index][1] == indent:
+        number, _, content = lines[index]
+        if _is_item(content):
+            raise YamlError("line %d: a list item in a mapping" % number)
+        match = _KEY.match(content)
+        if not match:
+            raise YamlError("line %d: not a `key: value` line" % number)
+        key, rest = match.group(1), match.group(2)
+        if key in out:
+            raise YamlError("line %d: the key %s twice" % (number, key))
+        index += 1
+        if rest is None or rest.startswith("#"):
+            nested = index < len(lines) and (lines[index][1] > indent or (lines[index][1] == indent and _is_item(lines[index][2])))
+            if nested:
+                out[key], index = _block(lines, index, lines[index][1], depth + 1)
+            else:
+                out[key] = None
+        else:
+            out[key] = _scalar(rest, number)
+    if index < len(lines) and lines[index][1] > indent:
+        raise YamlError("line %d: unexpected indentation" % lines[index][0])
+    return out, index
+
+
+def _sequence(lines, index, indent, depth):
+    out = []
+    while index < len(lines) and lines[index][1] == indent and _is_item(lines[index][2]):
+        number, _, content = lines[index]
+        rest = content[1:].lstrip(" ")
+        if not rest or rest.startswith("#"):
+            raise YamlError("line %d: an empty list item" % number)
+        if _KEY.match(rest):
+            # A mapping item: its first line is the rest of this one, its other lines are indented to the same column.
+            lines[index] = [number, indent + len(content) - len(rest), rest]
+            value, index = _mapping(lines, index, lines[index][1], depth + 1)
+            out.append(value)
+        else:
+            out.append(_scalar(rest, number))
+            index += 1
+    if index < len(lines) and lines[index][1] > indent:
+        raise YamlError("line %d: unexpected indentation" % lines[index][0])
+    return out, index
+
+
+def _scalar(text, number, in_flow=False):
+    text = text.strip(" ")
+    if text.startswith('"') or text.startswith("'"):
+        value, rest = _quoted(text, number)
+        rest = rest.strip(" ")
+        if rest and not (rest.startswith("#") and not in_flow):
+            raise YamlError("line %d: text after a quoted string" % number)
+        return value
+    if text.startswith("[") and not in_flow:
+        return _flow(text, number)
+    if " #" in text:
+        text = text[:text.index(" #")].rstrip(" ")
+    if not text:
+        raise YamlError("line %d: an empty value" % number)
+    if text == "{}":
+        return {}
+    if text[0] in "[]{}&*!|>%@`#,?" or text.startswith("- ") or ": " in text or text.endswith(":"):
+        raise YamlError("line %d: unsupported YAML (quote the value): %s" % (number, text))
+    if text in ("true", "false"):
+        return text == "true"
+    if text in ("null", "~"):
+        return None
+    if _INT.match(text):
+        return int(text)
+    if _AMBIGUOUS.match(text):
+        raise YamlError("line %d: ambiguous plain value, quote it: %s" % (number, text))
+    return text
+
+
+def _quoted(text, number):
+    quote = text[0]
+    out = []
+    i = 1
+    while i < len(text):
+        ch = text[i]
+        if quote == "'" and ch == "'":
+            if text[i + 1:i + 2] == "'":
+                out.append("'")
+                i += 2
+                continue
+            return "".join(out), text[i + 1:]
+        if quote == '"' and ch == "\\":
+            nxt = text[i + 1:i + 2]
+            if nxt not in ('"', "\\"):
+                raise YamlError("line %d: only \\\" and \\\\ escapes are supported" % number)
+            out.append(nxt)
+            i += 2
+            continue
+        if quote == '"' and ch == '"':
+            return "".join(out), text[i + 1:]
+        out.append(ch)
+        i += 1
+    raise YamlError("line %d: an unterminated string" % number)
+
+
+def _flow(text, number):
+    rest = text[1:]
+    items = []
+    while True:
+        rest = rest.lstrip(" ")
+        if rest.startswith("]") and not items:
+            rest = rest[1:]
+            break
+        if rest.startswith('"') or rest.startswith("'"):
+            value, rest = _quoted(rest, number)
+        else:
+            end = min([p for p in (rest.find(","), rest.find("]")) if p >= 0] or [-1])
+            if end < 0:
+                raise YamlError("line %d: an unterminated list" % number)
+            value, rest = _scalar(rest[:end], number, True), rest[end:]
+        items.append(value)
+        rest = rest.lstrip(" ")
+        if rest.startswith(","):
+            rest = rest[1:]
+            continue
+        if rest.startswith("]"):
+            rest = rest[1:]
+            break
+        raise YamlError("line %d: a malformed list" % number)
+    rest = rest.strip(" ")
+    if rest and not rest.startswith("#"):
+        raise YamlError("line %d: text after a list" % number)
+    return items
+
+
+# --- JSON Schema (the subset the schemas use) -------------------------------------------------------------------------
+
+def _pointer(root, ref):
+    if not ref.startswith("#/"):
+        raise ValueError("only local references: " + ref)
+    node = root
+    for part in ref[2:].split("/"):
+        node = node[part.replace("~1", "/").replace("~0", "~")]
+    return node
+
+
+def _type_ok(value, kind):
+    return {
+        "object": isinstance(value, dict),
+        "array": isinstance(value, list),
+        "string": isinstance(value, str),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+        "null": value is None,
+    }[kind]
+
+
+def schema_errors(value, schema, root=None, path="$"):
+    root = root if root is not None else schema
+    if "$ref" in schema:
+        return schema_errors(value, _pointer(root, schema["$ref"]), root, path)
+    errors = []
+    kind = schema.get("type")
+    if kind and not _type_ok(value, kind):
+        return ["%s: must be %s" % (path, "an " + kind if kind[0] in "aeiou" else "a " + kind)]
+    if "const" in schema and value != schema["const"]:
+        errors.append("%s: must be %s" % (path, json.dumps(schema["const"])))
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append("%s: must be one of %s" % (path, ", ".join(json.dumps(v) for v in schema["enum"])))
+    if isinstance(value, str):
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            errors.append("%s: %s does not match %s" % (path, json.dumps(value), schema["pattern"]))
+        if len(value) > schema.get("maxLength", len(value)) or len(value) < schema.get("minLength", 0):
+            errors.append("%s: wrong length" % path)
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < schema.get("minimum", value) or value > schema.get("maximum", value):
+            errors.append("%s: out of range" % path)
+    if isinstance(value, dict):
+        for key in schema.get("required", []):
+            if key not in value:
+                errors.append("%s: %s is missing" % (path, key))
+        if len(value) > schema.get("maxProperties", len(value)):
+            errors.append("%s: too many entries" % path)
+        for key, item in value.items():
+            sub = "%s.%s" % (path, key)
+            if key in schema.get("properties", {}):
+                errors += schema_errors(item, schema["properties"][key], root, sub)
+                continue
+            matched = [s for p, s in schema.get("patternProperties", {}).items() if re.search(p, key)]
+            for sub_schema in matched:
+                errors += schema_errors(item, sub_schema, root, sub)
+            if matched:
+                continue
+            extra = schema.get("additionalProperties", True)
+            if extra is False:
+                errors.append("%s: unknown key" % sub)
+            elif isinstance(extra, dict):
+                errors += schema_errors(item, extra, root, sub)
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", len(value)):
+            errors.append("%s: wrong number of items" % path)
+        if schema.get("uniqueItems") and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
+            errors.append("%s: repeated items" % path)
+        if "items" in schema:
+            for i, item in enumerate(value):
+                errors += schema_errors(item, schema["items"], root, "%s[%d]" % (path, i))
+    return errors
+
+
+def _here():
+    return os.path.dirname(os.path.realpath(__file__))
+
+
+def load_schema(name):
+    with open(os.path.join(_here(), "schemas", SCHEMA_FILES[name])) as handle:
+        return json.load(handle)
+
+
+def parse_semver(text):
+    return tuple(int(p) for p in text.split("."))
+
+
+def load_manifest(text, expected, what):
+    """Parse and validate a manifest of the kind `expected`; an unknown or another version is refused first."""
+    try:
+        data = yaml_load(text)
+    except YamlError as exc:
+        raise Refused("%s: not a valid manifest: %s" % (what, exc))
+    if not isinstance(data, dict):
+        raise Refused("%s: not a mapping" % what)
+    declared = data.get("schema")
+    if declared != expected:
+        family = expected.rsplit("/", 1)[0] + "/"
+        if isinstance(declared, str) and declared.startswith(family):
+            raise Refused("%s: manifest version %s is not supported by sos-adapter %s (it reads %s): update sos-adapter "
+                          "first, or pin a release made for this one" % (what, declared, VERSION, expected))
+        raise Refused("%s: schema %s is unknown (expected %s)" % (what, json.dumps(declared), expected))
+    errors = schema_errors(data, load_schema(expected))
+    if errors:
+        raise Refused("%s: invalid:\n  %s" % (what, "\n  ".join(errors[:20])))
+    return data
+
+
+def check_adapter_semantics(data, what):
+    """What the schema cannot say: the package's files, units and check refer to declared files, state is coherent."""
+    files = {f["path"]: f.get("mode", "0644") for f in data["files"]}
+    problems = []
+    if len(files) != len(data["files"]):
+        problems.append("a file is listed twice")
+    if "adapter.yaml" in files:
+        problems.append("adapter.yaml is not a listed file")
+    for path in files:
+        if any(p.startswith(q + "/") for q in files for p in [path]):
+            problems.append("%s: a file and a directory at once" % path)
+    for unit in data["units"]:
+        if unit["file"] not in files:
+            problems.append("unit %s: %s is not a listed file" % (unit["name"], unit["file"]))
+    if len({u["name"] for u in data["units"]}) != len(data["units"]):
+        problems.append("a unit is listed twice")
+    if data["config"]["example"] not in files:
+        problems.append("config.example %s is not a listed file" % data["config"]["example"])
+    if data["state"]["version"] not in data["state"]["reads"]:
+        problems.append("state.version %d is not in state.reads" % data["state"]["version"])
+    cli = data["compatibility"]["cli"]
+    if parse_semver(cli["min"]) >= parse_semver(cli["below"]):
+        problems.append("compatibility.cli: min is not below `below`")
+    check = data.get("check")
+    if check:
+        program = check["argv"][0]
+        if not program.startswith("{release}/") or files.get(program[len("{release}/"):]) != "0755":
+            problems.append("check.argv[0] must be {release}/<a listed file of mode 0755>")
+        if any("{" in arg for arg in check["argv"][1:]):
+            problems.append("check: placeholders only in argv[0]")
+    if problems:
+        raise Refused("%s: invalid:\n  %s" % (what, "\n  ".join(problems)))
+    return data
+
+
+def cli_compatible(data):
+    cli = data["compatibility"]["cli"]
+    return parse_semver(cli["min"]) <= parse_semver(VERSION) < parse_semver(cli["below"])
+
+
+# --- Paths and host settings ------------------------------------------------------------------------------------------
+
+class Paths:
+    def __init__(self, root):
+        self.root = root
+        r = lambda *p: os.path.join(root, *p) if root else os.path.join("/", *p)  # noqa: E731
+        self.opt = r("opt", "sos-adapter")
+        self.cli = os.path.join(self.opt, "cli")
+        self.adapters = os.path.join(self.opt, "adapters")
+        self.sbin = r("usr", "local", "sbin", "sos-adapter")
+        self.etc = r("etc", "sos-adapter")
+        self.conf = os.path.join(self.etc, "sos-adapter.conf")
+        self.trust = os.path.join(self.etc, "trust")
+        self.tokens = os.path.join(self.etc, "tokens")
+        self.token = os.path.join(self.etc, "github-token")
+        self.instances_etc = os.path.join(self.etc, "instances")
+        self.var = r("var", "lib", "sos-adapter")
+        self.records = os.path.join(self.var, "instances")
+        self.lock = os.path.join(self.var, "lock")
+        self.cache = r("var", "cache", "sos-adapter")
+        self.units = r("etc", "systemd", "system")
+
+    def instance_dir(self, instance):
+        return os.path.join(self.adapters, instance)
+
+    def env_file(self, instance):
+        return os.path.join(self.instances_etc, instance, "env")
+
+    def record(self, instance):
+        return os.path.join(self.records, instance + ".json")
+
+    def trust_anchor(self, repository):
+        return os.path.join(self.trust, repository.replace("/", "__") + ".allowed_signers")
+
+
+def read_conf(paths):
+    if not os.path.exists(paths.conf):
+        raise Refused("%s is missing: install sos-adapter first (sos-adapter self install, README.md \"Bootstrap\")"
+                      % paths.conf)
+    conf = {}
+    with open(paths.conf) as handle:
+        for number, line in enumerate(handle, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            if not sep or key not in ("host", "deployment", "api"):
+                raise Refused("%s line %d: expected host=, deployment= or api=" % (paths.conf, number))
+            conf[key] = value.strip()
+    for key in ("host", "deployment"):
+        if not conf.get(key):
+            raise Refused("%s: %s= is missing" % (paths.conf, key))
+    conf.setdefault("api", "https://api.github.com")
+    return conf
+
+
+def read_deployment(paths, conf):
+    path = conf["deployment"]
+    if not os.path.isabs(path):
+        raise Refused("%s: deployment= needs an absolute path" % paths.conf)
+    if paths.root:
+        path = os.path.join(paths.root, path.lstrip("/"))
+    try:
+        with open(path) as handle:
+            text = handle.read(MAX_MANIFEST + 1)
+    except OSError as exc:
+        raise Refused("the deployment manifest %s cannot be read: %s" % (path, exc.strerror))
+    data = load_manifest(text, DEPLOYMENT_SCHEMA, path)
+    if data["host"] != conf["host"]:
+        raise Refused("%s is the manifest of host %s, this host is %s (%s): nothing done"
+                      % (path, data["host"], conf["host"], paths.conf))
+    if data["cli"]["repository"] != CLI_REPOSITORY and os.environ.get("SOS_ADAPTER_CLI_REPOSITORY") != data["cli"]["repository"]:
+        raise Refused("%s: cli.repository must be %s" % (path, CLI_REPOSITORY))
+    data["instances"] = data.get("instances") or {}
+    reserved = sorted(set(data["instances"]) & set(RESERVED))
+    if reserved:
+        raise Refused("%s: %s is a command of sos-adapter, not an instance id" % (path, reserved[0]))
+    return data
+
+
+def signer_of(pin):
+    return pin.get("signer") or "release@" + pin["repository"].split("/", 1)[1]
+
+
+def need_root(paths):
+    if not paths.root and os.geteuid() != 0:
+        raise Refused("run it as root (sudo)")
+
+
+class Lock:
+    """One operation at a time on the host: every command that changes something holds this lock."""
+
+    def __init__(self, paths):
+        self.paths = paths
+        self.handle = None
+
+    def __enter__(self):
+        os.makedirs(self.paths.var, mode=0o755, exist_ok=True)
+        self.handle = open(self.paths.lock, "a")
+        try:
+            fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.handle.close()
+            raise Refused("another sos-adapter operation is running (%s): nothing done" % self.paths.lock)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.handle, fcntl.LOCK_UN)
+        self.handle.close()
+
+
+def write_atomic(path, data, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as handle:
+        handle.write(data if isinstance(data, bytes) else data.encode())
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def link(target, path):
+    """Point the symlink `path` at `target` in one step (a timer firing meanwhile sees the old or the new one)."""
+    tmp = path + ".new"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(target, tmp)
+    os.replace(tmp, path)
+
+
+def link_name(path):
+    if not os.path.islink(path):
+        return None
+    return os.path.basename(os.readlink(path))
+
+
+# --- Releases: download, signature, digest, a safe unpack -------------------------------------------------------------
+
+class _NoCrossRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirects only to https (or the loopback, for the tests); the token never follows (an unredirected header)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def check_url(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost")):
+        return url
+    raise Refused("not an https address: %s" % url)
+
+
+class GitHub:
+    def __init__(self, paths, api):
+        self.paths = paths
+        self.api = check_url(api.rstrip("/"))
+        self.opener = urllib.request.build_opener(_NoCrossRedirect())
+
+    def token(self, repository):
+        for path in (os.path.join(self.paths.tokens, repository.replace("/", "__")), self.paths.token):
+            if os.path.exists(path):
+                if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
+                    raise Refused("%s holds a token: its mode must be 600" % path)
+                with open(path) as handle:
+                    return handle.read().strip() or None
+        return None
+
+    def get(self, url, accept, limit, repository):
+        request = urllib.request.Request(check_url(url), headers={"Accept": accept, "User-Agent": "sos-adapter/" + VERSION,
+                                                                  "X-GitHub-Api-Version": "2022-11-28"})
+        token = self.token(repository)
+        if token:
+            request.add_unredirected_header("Authorization", "Bearer " + token)
+        try:
+            with self.opener.open(request, timeout=60) as response:
+                data = response.read(limit + 1)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403, 404):
+                raise Refused("%s: not found, or the download token cannot read it (HTTP %d)" % (url, exc.code))
+            raise Refused("%s: HTTP %d" % (url, exc.code))
+        except (urllib.error.URLError, OSError) as exc:
+            raise Refused("%s: %s" % (url, getattr(exc, "reason", exc)))
+        if len(data) > limit:
+            raise Refused("%s: larger than %d bytes" % (url, limit))
+        return data
+
+    def release(self, repository, version):
+        url = "%s/repos/%s/releases/tags/v%s" % (self.api, repository, version)
+        try:
+            data = json.loads(self.get(url, "application/vnd.github+json", MAX_JSON, repository).decode())
+        except ValueError:
+            raise Refused("%s: not JSON" % url)
+        if data.get("draft"):
+            raise Refused("release v%s of %s is a draft" % (version, repository))
+        return data
+
+    def asset(self, repository, release, name, limit):
+        found = [a for a in release.get("assets", []) if a.get("name") == name]
+        if len(found) != 1:
+            raise Refused("release %s of %s has no %s" % (release.get("tag_name"), repository, name))
+        url = "%s/repos/%s/releases/assets/%d" % (self.api, repository, int(found[0]["id"]))
+        return found[0], self.get(url, "application/octet-stream", limit, repository)
+
+
+def ssh_verify(paths, repository, principal, sums, signature):
+    anchor = paths.trust_anchor(repository)
+    if not os.path.exists(anchor):
+        raise Refused("no trust anchor for %s: %s (README.md, \"Trust anchors\")" % (repository, anchor))
+    keygen = os.environ.get("SOS_ADAPTER_SSH_KEYGEN", "ssh-keygen")
+    if not shutil.which(keygen):
+        raise Refused("ssh-keygen (OpenSSH 8.2 or later) is needed")
+    with tempfile.TemporaryDirectory(prefix="sos-adapter-sig-") as tmp:
+        sig = os.path.join(tmp, "SHA256SUMS.sig")
+        with open(sig, "wb") as handle:
+            handle.write(signature)
+        done = subprocess.run([keygen, "-Y", "verify", "-f", anchor, "-I", principal, "-n", "file", "-s", sig],
+                              input=sums, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if done.returncode != 0:
+        raise Refused("SHA256SUMS.sig of %s: not signed by %s of %s" % (repository, principal, anchor))
+
+
+_SUMS_LINE = re.compile(r"^([0-9a-f]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._+-]{0,200})$")
+
+
+def pinned_name(sums, digest, repository, version):
+    """The package's name in the signed SHA256SUMS: the one .tar.gz whose sha256 is the pinned digest."""
+    wanted = digest.split(":", 1)[1]
+    names = []
+    for line in sums.decode("utf-8", "replace").splitlines():
+        match = _SUMS_LINE.match(line)
+        if not match:
+            raise Refused("SHA256SUMS of %s v%s: a malformed line" % (repository, version))
+        if match.group(1) == wanted and match.group(2).endswith(".tar.gz"):
+            names.append(match.group(2))
+    if len(names) != 1:
+        raise Refused("release v%s of %s does not hold the pinned package %s: the version and the digest of the manifest "
+                      "do not belong together" % (version, repository, digest))
+    return names[0]
+
+
+def check_release(github, paths, pin):
+    """Read-only: the release exists, SHA256SUMS is signed by the trust anchor and names the pinned digest."""
+    release = github.release(pin["repository"], pin["version"])
+    _, sums = github.asset(pin["repository"], release, "SHA256SUMS", MAX_SMALL)
+    _, signature = github.asset(pin["repository"], release, "SHA256SUMS.sig", MAX_SMALL)
+    ssh_verify(paths, pin["repository"], signer_of(pin), sums, signature)
+    name = pinned_name(sums, pin["digest"], pin["repository"], pin["version"])
+    asset = [a for a in release.get("assets", []) if a.get("name") == name]
+    if len(asset) != 1:
+        raise Refused("release v%s of %s has no %s" % (pin["version"], pin["repository"], name))
+    if asset[0].get("digest") and asset[0]["digest"] != pin["digest"]:
+        raise Refused("%s of v%s: GitHub's digest %s is not the pinned %s" % (name, pin["version"], asset[0]["digest"],
+                                                                             pin["digest"]))
+    return release, name
+
+
+def download(github, paths, pin, dest):
+    """The pinned package into dest/<name>, checked against the signed SHA256SUMS and the pinned digest."""
+    release, name = check_release(github, paths, pin)
+    _, archive = github.asset(pin["repository"], release, name, MAX_ARCHIVE)
+    if "sha256:" + hashlib.sha256(archive).hexdigest() != pin["digest"]:
+        raise Refused("%s: its sha256 is not the pinned %s" % (name, pin["digest"]))
+    os.makedirs(dest, exist_ok=True)
+    path = os.path.join(dest, name)
+    with open(path, "wb") as handle:
+        handle.write(archive)
+    return path
+
+
+def local_package(directory, pin, paths):
+    """An offline copy of a release (the three files in one directory), checked as a download is."""
+    def read(name, limit):
+        path = os.path.join(directory, name)
+        if not os.path.isfile(path) or os.path.getsize(path) > limit:
+            raise Refused("%s: missing or too large" % path)
+        with open(path, "rb") as handle:
+            return handle.read()
+    sums, signature = read("SHA256SUMS", MAX_SMALL), read("SHA256SUMS.sig", MAX_SMALL)
+    ssh_verify(paths, pin["repository"], signer_of(pin), sums, signature)
+    name = pinned_name(sums, pin["digest"], pin["repository"], pin["version"])
+    archive = read(name, MAX_ARCHIVE)
+    if "sha256:" + hashlib.sha256(archive).hexdigest() != pin["digest"]:
+        raise Refused("%s: its sha256 is not the pinned %s" % (name, pin["digest"]))
+    return os.path.join(directory, name)
+
+
+def _safe_member(name, top):
+    if name.startswith("/") or "\\" in name or "\0" in name:
+        return None
+    parts = name.rstrip("/").split("/")
+    if parts[0] != top or any(p in ("", ".", "..") for p in parts):
+        return None
+    return "/".join(parts[1:])
+
+
+def unpack(archive, dest, top, allowed=None):
+    """Unpack the package archive into the new directory dest without trusting it: one top directory `top`, regular
+    files and directories only (no links, devices, absolute paths or `..`), limited sizes, and, with `allowed`, only
+    the listed files. Returns the relative paths of the files."""
+    os.makedirs(dest)
+    files = []
+    total = 0
+    try:
+        tar = tarfile.open(archive, "r:gz")
+    except (tarfile.TarError, OSError) as exc:
+        raise Refused("%s: not a gzip tar archive (%s)" % (os.path.basename(archive), exc))
+    with tar:
+        seen = set()
+        count = 0
+        while True:
+            try:
+                member = tar.next()
+            except (tarfile.TarError, OSError, EOFError) as exc:
+                raise Refused("%s: a damaged archive (%s)" % (os.path.basename(archive), exc))
+            if member is None:
+                break
+            count += 1
+            if count > MAX_MEMBERS:
+                raise Refused("%s: more than %d members" % (os.path.basename(archive), MAX_MEMBERS))
+            rel = _safe_member(member.name, top)
+            if rel is None:
+                raise Refused("%s: a member outside %s/: %s" % (os.path.basename(archive), top, member.name))
+            if rel in seen:
+                raise Refused("%s: %s twice" % (os.path.basename(archive), member.name))
+            seen.add(rel)
+            if member.isdir():
+                if rel:
+                    os.makedirs(os.path.join(dest, rel), mode=0o755, exist_ok=True)
+                continue
+            if not member.isreg():
+                raise Refused("%s: %s is not a regular file (a link or a device)" % (os.path.basename(archive), member.name))
+            if not rel:
+                raise Refused("%s: a file in place of the top directory" % os.path.basename(archive))
+            if allowed is not None and rel not in allowed:
+                raise Refused("%s: %s is not listed in the package manifest" % (os.path.basename(archive), rel))
+            if member.size > MAX_MEMBER:
+                raise Refused("%s: %s is larger than %d bytes" % (os.path.basename(archive), rel, MAX_MEMBER))
+            total += member.size
+            if total > MAX_UNPACKED:
+                raise Refused("%s: more than %d bytes unpacked" % (os.path.basename(archive), MAX_UNPACKED))
+            target = os.path.join(dest, rel)
+            if os.path.lexists(target) or os.path.islink(os.path.dirname(target)):
+                raise Refused("%s: %s collides" % (os.path.basename(archive), rel))
+            os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+            source = tar.extractfile(member)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            with os.fdopen(fd, "wb") as handle:
+                try:
+                    shutil.copyfileobj(source, handle)
+                except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+                    raise Refused("%s: a damaged archive (%s)" % (os.path.basename(archive), exc))
+            files.append(rel)
+    return files
+
+
+def tree_digest(directory):
+    """The content of an installed version: paths, modes and contents (an installed version never changes)."""
+    out = hashlib.sha256()
+    for base, dirs, files in sorted(os.walk(directory)):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(base, name)
+            out.update(os.path.relpath(path, directory).encode() + b"\0")
+            out.update(b"%o\0" % stat.S_IMODE(os.lstat(path).st_mode))
+            with open(path, "rb") as handle:
+                out.update(hashlib.sha256(handle.read()).digest())
+    return out.hexdigest()
+
+
+class Package:
+    """An unpacked adapter release: its manifest and its files."""
+
+    def __init__(self, directory, data):
+        self.dir = directory
+        self.data = data
+        self.version = data["version"]
+
+    @classmethod
+    def load(cls, directory, what=None):
+        path = os.path.join(directory, "adapter.yaml")
+        try:
+            with open(path) as handle:
+                text = handle.read(MAX_MANIFEST + 1)
+        except OSError:
+            raise Refused("%s: adapter.yaml is missing: the package is not an sos-adapter package" % (what or directory))
+        data = check_adapter_semantics(load_manifest(text, ADAPTER_SCHEMA, what or path), what or path)
+        return cls(directory, data)
+
+    def modes(self):
+        return {f["path"]: int(f.get("mode", "0644"), 8) for f in self.data["files"]}
+
+    def units(self):
+        return [(u["name"], u["file"], bool(u.get("enable"))) for u in self.data["units"]]
+
+
+def stage_adapter(archive, releases, pin, adapter):
+    """Unpack, check and fix the modes of the package in releases/<version>.tmp, then publish it as
+    releases/<version>. An installed version is never changed: the same content is kept, another one refused."""
+    version = pin["version"]
+    name = os.path.basename(archive)
+    top = name[:-len(".tar.gz")]
+    dest = os.path.join(releases, version)
+    tmp = dest + ".tmp"
+    if os.path.lexists(tmp):
+        shutil.rmtree(tmp)
+    make_dirs(releases, os.path.dirname(os.path.dirname(os.path.dirname(releases))))
+    try:
+        unpack(archive, tmp, top)
+        package = Package.load(tmp, "%s v%s" % (pin["repository"], version))
+        check_package(package, pin, adapter)
+        listed = set(package.modes()) | {"adapter.yaml"}
+        present = set()
+        for base, _, files in os.walk(tmp):
+            for f in files:
+                present.add(os.path.relpath(os.path.join(base, f), tmp))
+        if present - listed:
+            raise Refused("%s: %s is not listed in adapter.yaml" % (name, sorted(present - listed)[0]))
+        if listed - present:
+            raise Refused("%s: %s is listed but missing" % (name, sorted(listed - present)[0]))
+        set_modes(tmp, package)
+        if os.path.isdir(dest):
+            if tree_digest(dest) != tree_digest(tmp):
+                raise Refused("%s differs from this package: an installed version is never changed" % dest)
+            shutil.rmtree(tmp)
+        else:
+            os.rename(tmp, dest)
+    except BaseException:
+        if os.path.lexists(tmp):
+            shutil.rmtree(tmp)
+        raise
+    return Package.load(dest)
+
+
+def set_modes(directory, package):
+    """The modes of the manifest (never the archive's): files 0644 or 0755, directories 0755."""
+    for rel, mode in package.modes().items():
+        os.chmod(os.path.join(directory, rel), mode)
+    os.chmod(os.path.join(directory, "adapter.yaml"), 0o644)
+    for base, dirs, _ in os.walk(directory):
+        for d in dirs:
+            os.chmod(os.path.join(base, d), 0o755)
+    os.chmod(directory, 0o755)
+
+
+def make_dirs(path, top):
+    """path and its parents up to top, each 0755 whatever the umask (an unprivileged self-check reads them)."""
+    os.makedirs(path, exist_ok=True)
+    while True:
+        os.chmod(path, 0o755)
+        if os.path.normpath(path) == os.path.normpath(top) or len(path) <= len(top):
+            break
+        path = os.path.dirname(path)
+
+
+def check_package(package, pin, adapter):
+    data = package.data
+    if data["version"] != pin["version"]:
+        raise Refused("the package says version %s, the release is v%s" % (data["version"], pin["version"]))
+    if adapter and data["adapter"] != adapter:
+        raise Refused("the package is adapter %s, the manifest pins %s" % (data["adapter"], adapter))
+    if not cli_compatible(data):
+        cli = data["compatibility"]["cli"]
+        raise Refused("adapter %s %s needs sos-adapter >= %s and < %s, this is %s (sos-adapter self update)"
+                      % (data["adapter"], data["version"], cli["min"], cli["below"], VERSION))
+
+
+def runtime_problems(package):
+    runtime = package.data.get("runtime") or {}
+    problems = []
+    python = runtime.get("python")
+    if python:
+        interpreter = os.environ.get("SOS_ADAPTER_PYTHON", "python3")
+        done = subprocess.run([interpreter, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True) \
+            if shutil.which(interpreter) else None
+        have = done.stdout.strip() if done and done.returncode == 0 else None
+        if not have or parse_semver(have + ".0") < parse_semver(python + ".0"):
+            problems.append("Python %s or later is needed (%s: %s)" % (python, interpreter, have or "missing"))
+    for command in runtime.get("commands", []):
+        if not shutil.which(command):
+            problems.append("the command %s is missing" % command)
+    return problems
+
+
+def self_check(package, release_dir):
+    """The package's check: its own program, as an unprivileged user, with no settings, before anything changes."""
+    check = package.data.get("check")
+    if not check:
+        return None
+    argv = [a.replace("{release}", release_dir) for a in check["argv"]]
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
+    if os.geteuid() == 0:
+        nobody = pwd.getpwnam("nobody")
+        argv = ["setpriv", "--reuid=%d" % nobody.pw_uid, "--regid=%d" % nobody.pw_gid, "--clear-groups", "--"] + argv
+    try:
+        done = subprocess.run(argv, env=env, cwd="/", stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True, timeout=CHECK_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "the self-check did not run: %s" % exc
+    if done.returncode != 0 or check["expect"] not in done.stdout:
+        return "the self-check failed (exit %d): %s" % (done.returncode, done.stdout.strip()[:300])
+    return None
+
+
+# --- systemd ----------------------------------------------------------------------------------------------------------
+
+class Systemd:
+    def __init__(self):
+        self.command = os.environ.get("SOS_ADAPTER_SYSTEMCTL", "systemctl")
+
+    def run(self, *args):
+        done = subprocess.run([self.command] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True)
+        return done.returncode, (done.stdout + done.stderr).strip()
+
+    def must(self, *args):
+        code, out = self.run(*args)
+        if code != 0:
+            raise Refused("systemctl %s: %s" % (" ".join(args), out or "exit %d" % code))
+
+    def state(self, unit):
+        enabled = self.run("is-enabled", unit)[1].splitlines()
+        active = self.run("is-active", unit)[1].splitlines()
+        return (enabled[0] if enabled else "unknown"), (active[0] if active else "unknown")
+
+
+def unit_name(instance, name):
+    return "sos-%s_%s" % (instance, name)
+
+
+def render_unit(package, rel, instance, paths, binding):
+    with open(os.path.join(package.dir, rel)) as handle:
+        text = handle.read()
+    values = {
+        "@INSTANCE@": instance,
+        "@RELEASE@": os.path.join(paths.instance_dir(instance).replace(paths.root, "", 1) if paths.root else
+                                  paths.instance_dir(instance), "current"),
+        "@CONFIG@": paths.env_file(instance).replace(paths.root, "", 1) if paths.root else paths.env_file(instance),
+        "@STATE@": "sos-adapter-" + instance,
+        "@BINDING@": binding or "",
+    }
+    for token in set(re.findall(r"@[A-Z_]+@", text)):
+        if token not in PLACEHOLDERS:
+            raise Refused("%s: unknown placeholder %s" % (rel, token))
+        if token == "@BINDING@" and not binding:
+            raise Refused("%s uses @BINDING@, the manifest's instance has no binding" % rel)
+    for token, value in values.items():
+        text = text.replace(token, value)
+    return text
+
+
+_PRIVILEGED = re.compile(r"^(?:Exec(?:Start|StartPre|StartPost|Stop|StopPost|Reload|Condition))\s*=\s*[@:\-]*[+!]")
+
+
+def unit_problems(name, text):
+    """The adapter's own code never runs as root: a service has DynamicUser= or a non-root User=, no privileged
+    Exec prefix (+, !) and no capabilities."""
+    problems = []
+    if not name.endswith(".service"):
+        return problems
+    settings = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if _PRIVILEGED.match(line):
+            problems.append("%s: a privileged command prefix (+ or !): %s" % (name, line))
+        key, sep, value = line.partition("=")
+        if sep:
+            settings.setdefault(key.strip(), []).append(value.strip())
+    dynamic = any(v.lower() in ("yes", "true", "1", "on") for v in settings.get("DynamicUser", []))
+    users = settings.get("User", [])
+    if not dynamic and (not users or users[-1] in ("root", "0")):
+        problems.append("%s: runs as root (set DynamicUser=yes or a User= of its own)" % name)
+    for key in ("AmbientCapabilities", "PermissionsStartOnly"):
+        if settings.get(key):
+            problems.append("%s: %s= is not allowed" % (name, key))
+    return problems
+
+
+def oneshot(text):
+    return any(line.strip().replace(" ", "") == "Type=oneshot" for line in text.splitlines())
+
+
+# --- Instances --------------------------------------------------------------------------------------------------------
+
+class Host:
+    def __init__(self, root=None):
+        self.paths = Paths(root if root is not None else os.environ.get("SOS_ADAPTER_ROOT", ""))
+        self.systemd = Systemd()
+        self._conf = None
+        self._deployment = None
+
+    @property
+    def conf(self):
+        if self._conf is None:
+            self._conf = read_conf(self.paths)
+        return self._conf
+
+    @property
+    def deployment(self):
+        if self._deployment is None:
+            self._deployment = read_deployment(self.paths, self.conf)
+        return self._deployment
+
+    def github(self):
+        return GitHub(self.paths, self.conf["api"])
+
+    def pin(self, instance):
+        instances = self.deployment["instances"]
+        if instance not in instances:
+            raise Refused("instance %s is not in the deployment manifest of host %s (sos-adapter list)"
+                          % (instance, self.deployment["host"]))
+        return instances[instance]
+
+    # The record: what the CLI knows of an instance beyond its files (the units it installed, the state format, an
+    # operation in progress).
+    def record(self, instance):
+        path = self.paths.record(instance)
+        if not os.path.exists(path):
+            return {"record": RECORD_VERSION, "units": [], "state_version": None, "operation": None}
+        with open(path) as handle:
+            data = json.load(handle)
+        if data.get("record") != RECORD_VERSION:
+            raise Refused("%s: record version %s is not supported by sos-adapter %s (sos-adapter self rollback)"
+                          % (path, data.get("record"), VERSION))
+        return data
+
+    def save_record(self, instance, data):
+        write_atomic(self.paths.record(instance), json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+    def releases(self, instance):
+        return os.path.join(self.paths.instance_dir(instance), "releases")
+
+    def active(self, instance):
+        return link_name(os.path.join(self.paths.instance_dir(instance), "current"))
+
+    def previous(self, instance):
+        return link_name(os.path.join(self.paths.instance_dir(instance), "previous"))
+
+    def installed(self, instance):
+        directory = self.releases(instance)
+        if not os.path.isdir(directory):
+            return []
+        return sorted((d for d in os.listdir(directory) if not d.endswith(".tmp")), key=_version_key)
+
+    def package(self, instance, version):
+        return Package.load(os.path.join(self.releases(instance), version))
+
+    def env_problems(self, instance, package):
+        path = self.paths.env_file(instance)
+        if not os.path.exists(path):
+            return ["%s is missing" % path]
+        problems = []
+        info = os.stat(path)
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            problems.append("%s holds secrets: its mode must be 600 (it is %o)" % (path, stat.S_IMODE(info.st_mode)))
+        values = read_env(path)
+        for key in package.data["config"].get("required", []):
+            if not values.get(key):
+                problems.append("%s: %s is empty" % (path, key))
+        return problems
+
+
+def _version_key(name):
+    try:
+        return (0, parse_semver(name))
+    except ValueError:
+        return (1, name)
+
+
+def read_env(path):
+    values = {}
+    with open(path) as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+class Switch:
+    """A controlled version switch of one instance: stop, switch the files and units, put the units back."""
+
+    def __init__(self, host, instance, pin):
+        self.host = host
+        self.paths = host.paths
+        self.systemd = host.systemd
+        self.instance = instance
+        self.pin = pin
+        self.dir = host.paths.instance_dir(instance)
+
+    def snapshot(self, units):
+        out = {}
+        for unit in units:
+            enabled, active = self.systemd.state(unit)
+            out[unit] = {"enabled": enabled == "enabled", "active": active in ("active", "activating", "reloading")}
+        return out
+
+    def stop(self, units, timeout):
+        """Timers first (no new run starts), then wait for a running collection to end, then stop the services."""
+        for unit in [u for u in units if u.endswith(".timer")]:
+            code, out = self.systemd.run("stop", unit)
+            if code != 0:
+                say("  WARNING: systemctl stop %s: %s" % (unit, out))
+        services = [u for u in units if u.endswith(".service")]
+        deadline = time.monotonic() + timeout
+        for unit in services:
+            path = os.path.join(self.paths.units, unit)
+            text = open(path).read() if os.path.exists(path) else ""
+            if oneshot(text):
+                waited = False
+                while self.systemd.state(unit)[1] in ("activating", "active", "reloading", "deactivating"):
+                    if not waited:
+                        say("  waiting for the running %s to end (up to %d s)" % (unit, timeout))
+                        waited = True
+                    if time.monotonic() > deadline:
+                        say("  %s still runs after %d s: stopping it" % (unit, timeout))
+                        break
+                    time.sleep(POLL)
+            code, out = self.systemd.run("stop", unit)
+            if code != 0:
+                say("  WARNING: systemctl stop %s: %s" % (unit, out))
+
+    def install_units(self, package, old_units):
+        """Write the package's units (rendered), remove the instance's units the package no longer has."""
+        binding = self.pin.get("binding")
+        wanted = {}
+        for name, rel, _ in package.units():
+            unit = unit_name(self.instance, name)
+            text = render_unit(package, rel, self.instance, self.paths, binding)
+            problems = unit_problems(unit, text)
+            if problems:
+                raise Refused("; ".join(problems))
+            wanted[unit] = text
+        for unit in old_units:
+            if unit not in wanted:
+                self.systemd.run("disable", unit)
+                path = os.path.join(self.paths.units, unit)
+                if os.path.exists(path):
+                    os.remove(path)
+        changed = []
+        for unit, text in wanted.items():
+            path = os.path.join(self.paths.units, unit)
+            current = open(path).read() if os.path.exists(path) else None
+            if current != text:
+                write_atomic(path, text)
+                changed.append(unit)
+        code, out = self.systemd.run("daemon-reload")
+        if code != 0:
+            raise Refused("systemctl daemon-reload: %s" % out)
+        return list(wanted), changed
+
+    def start(self, package, before, config_ok):
+        """Put the units back as they were; a unit new to the instance follows its `enable` once the settings are
+        complete and the instance ran before (or on a first install)."""
+        running_before = any(s["enabled"] for s in before.values()) or not before
+        for name, _, enable in package.units():
+            unit = unit_name(self.instance, name)
+            was = before.get(unit)
+            if was is not None:
+                if was["enabled"]:
+                    self.systemd.must("enable", unit)
+                elif self.systemd.state(unit)[0] == "enabled":
+                    self.systemd.must("disable", unit)
+                path = os.path.join(self.paths.units, unit)
+                restart = was["active"] and not (unit.endswith(".service") and oneshot(open(path).read()))
+                if restart:
+                    self.systemd.must("start", unit)
+            elif enable and config_ok and running_before:
+                self.systemd.must("enable", "--now", unit)
+
+    def verify(self, package, before, config_ok):
+        """The units that should run, run."""
+        expected = []
+        for name, _, enable in package.units():
+            unit = unit_name(self.instance, name)
+            was = before.get(unit)
+            path = os.path.join(self.paths.units, unit)
+            if unit.endswith(".service") and oneshot(open(path).read()):
+                continue
+            if (was and was["active"]) or (was is None and enable and config_ok and
+                                            (any(s["enabled"] for s in before.values()) or not before)):
+                expected.append(unit)
+        # A service that dies right after its start is active for a moment: give it VERIFY_WAIT seconds, then it must
+        # be active (and one still starting gets as long again).
+        if expected and VERIFY_WAIT > 0:
+            time.sleep(VERIFY_WAIT)
+        deadline = time.monotonic() + VERIFY_WAIT
+        while True:
+            down = [u for u in expected if self.systemd.state(u)[1] != "active"]
+            if not down or time.monotonic() > deadline:
+                break
+            time.sleep(POLL)
+        return ["%s is not active" % u for u in down]
+
+    def activate(self, package, before, old_units):
+        """Switch to package (installed in releases/<version>): files, units, then the units' former state."""
+        current = os.path.join(self.dir, "current")
+        was = link_name(current)
+        if was != package.version:
+            link(os.path.join("releases", package.version), current)
+            if was:
+                link(os.path.join("releases", was), os.path.join(self.dir, "previous"))
+        units, changed = self.install_units(package, old_units)
+        config_ok = not self.host.env_problems(self.instance, package)
+        self.start(package, before, config_ok)
+        return units, changed, config_ok
+
+
+def ensure_env(host, instance, package):
+    """The settings file from the package's example, once: an existing one is never written over."""
+    path = host.paths.env_file(instance)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(path), 0o700)
+    if os.path.exists(path):
+        return False
+    with open(os.path.join(package.dir, package.data["config"]["example"]), "rb") as handle:
+        write_atomic(path, handle.read(), 0o600)
+    return True
+
+
+def prepare(host, instance, pin, workdir, offline=None):
+    """Download (or take offline), verify and unpack the pinned release in workdir: nothing outside workdir."""
+    if offline:
+        archive = local_package(offline, pin, host.paths)
+    else:
+        archive = download(host.github(), host.paths, pin, os.path.join(workdir, "download"))
+    name = os.path.basename(archive)
+    unpacked = os.path.join(workdir, "package")
+    unpack(archive, unpacked, name[:-len(".tar.gz")])
+    package = Package.load(unpacked, "%s v%s" % (pin["repository"], pin["version"]))
+    check_package(package, pin, pin.get("adapter"))
+    listed = set(package.modes()) | {"adapter.yaml"}
+    for base, _, files in os.walk(unpacked):
+        for f in files:
+            rel = os.path.relpath(os.path.join(base, f), unpacked)
+            if rel not in listed:
+                raise Refused("%s: %s is not listed in adapter.yaml" % (name, rel))
+    set_modes(unpacked, package)
+    binding = pin.get("binding")
+    if binding:
+        function = binding.split("/", 1)[0]
+        if function not in [a["function"] for a in package.data["compatibility"].get("api", [])]:
+            raise Refused("the instance is bound to %s, the package does not speak %s" % (binding, function))
+    for unit_decl, rel, _ in package.units():
+        problems = unit_problems(unit_name(instance, unit_decl), render_unit(package, rel, instance, host.paths, binding))
+        if problems:
+            raise Refused("; ".join(problems))
+    problems = runtime_problems(package)
+    if problems:
+        raise Refused("the host lacks what %s %s needs: %s" % (package.data["adapter"], package.version, "; ".join(problems)))
+    problem = self_check(package, package.dir)
+    if problem:
+        raise Refused("%s %s: %s: nothing changed" % (package.data["adapter"], package.version, problem))
+    return archive, package
+
+
+def plan_lines(host, instance, pin, package, record):
+    lines = []
+    active = host.active(instance)
+    state = record.get("state_version")
+    reads = package.data["state"]["reads"]
+    if state is not None and state not in reads:
+        raise Refused("the installed state has format %d, %s %s reads %s: an update would lose it"
+                      % (state, package.data["adapter"], package.version, reads))
+    lines.append("state:     installed format %s; %s reads %s, writes %d" % (
+        state if state is not None else "none", package.version, reads, package.data["state"]["version"]))
+    if active and active != package.version:
+        try:
+            old = host.package(instance, active)
+            back = package.data["state"]["version"] in old.data["state"]["reads"]
+            lines.append("rollback:  to %s %s (automatic if the switch fails)" % (
+                active, "possible" if back else "NOT possible: it does not read format %d" % package.data["state"]["version"]))
+        except Refused:
+            lines.append("rollback:  the installed %s has no readable adapter.yaml" % active)
+    env = host.paths.env_file(instance)
+    if os.path.exists(env):
+        problems = host.env_problems(instance, package)
+        lines.append("config:    %s%s" % (env, ": " + "; ".join(problems) if problems else ": complete"))
+    else:
+        lines.append("config:    %s will be made from %s (then fill it in)" % (env, package.data["config"]["example"]))
+    for name, rel, enable in package.units():
+        unit = unit_name(instance, name)
+        path = os.path.join(host.paths.units, unit)
+        text = render_unit(package, rel, instance, host.paths, pin.get("binding"))
+        now = open(path).read() if os.path.exists(path) else None
+        lines.append("unit:      %s %s" % (unit, "new" if now is None else "unchanged" if now == text else "changed"))
+    for unit in record.get("units", []):
+        if unit not in [unit_name(instance, n) for n, _, _ in package.units()]:
+            lines.append("unit:      %s removed" % unit)
+    timeout = package.data["state"].get("stop_timeout", 300)
+    lines.append("steps:     stop the timers, wait for a running collection (up to %d s), stop the services, switch to "
+                 "%s, reload systemd, put the units back as they were, check them" % (timeout, package.version))
+    return lines
+
+
+def cmd_list(host, args):
+    data = host.deployment
+    rows = []
+    for instance, pin in sorted(data["instances"].items()):
+        active = host.active(instance)
+        rows.append({"instance": instance, "adapter": pin["adapter"], "binding": pin.get("binding"),
+                     "repository": pin["repository"], "pinned": pin["version"], "installed": active,
+                     "state": "up to date" if active == pin["version"] else "not installed" if not active else
+                     "differs from the pin"})
+    if os.path.isdir(host.paths.records):
+        for name in sorted(os.listdir(host.paths.records)):
+            instance = name[:-len(".json")]
+            if name.endswith(".json") and instance not in data["instances"] and host.active(instance):
+                rows.append({"instance": instance, "adapter": host.record(instance).get("adapter") or "-",
+                             "binding": None, "repository": None, "pinned": None, "installed": host.active(instance),
+                             "state": "not in the manifest (sos-adapter %s uninstall)" % instance})
+    cli = {"pinned": data["cli"]["version"], "installed": link_name(os.path.join(host.paths.cli, "current")),
+           "running": VERSION}
+    if "--json" in args:
+        print(json.dumps({"host": data["host"], "cli": cli, "instances": rows}, indent=2))
+        return 0
+    say("host %s (%s)" % (data["host"], host.conf["deployment"]))
+    say("sos-adapter: pinned %s, installed %s" % (cli["pinned"], cli["installed"] or "-"))
+    for row in rows:
+        say("%-12s %-36s pinned %-9s installed %-9s %s%s" % (
+            row["instance"], row["adapter"], row["pinned"] or "-", row["installed"] or "-", row["state"],
+            "  (binding %s)" % row["binding"] if row["binding"] else ""))
+    if not rows:
+        say("(no adapter instances)")
+    return 0
+
+
+def cmd_status(host, instance, args):
+    pin = host.pin(instance)
+    record = host.record(instance)
+    active = host.active(instance)
+    units = {}
+    for unit in record.get("units", []):
+        enabled, state = host.systemd.state(unit)
+        units[unit] = {"enabled": enabled, "active": state}
+    env = host.paths.env_file(instance)
+    out = {
+        "instance": instance, "adapter": pin["adapter"], "binding": pin.get("binding"),
+        "repository": pin["repository"], "pinned": pin["version"], "digest": pin["digest"],
+        "installed": active, "previous": host.previous(instance), "releases": host.installed(instance),
+        "state_version": record.get("state_version"), "operation": record.get("operation"), "units": units,
+        "config": {"path": env, "mode": "%o" % stat.S_IMODE(os.stat(env).st_mode) if os.path.exists(env) else None},
+    }
+    if "--json" in args:
+        print(json.dumps(out, indent=2))
+        return 0
+    say("instance:  %s (%s%s)" % (instance, pin["adapter"], ", binding " + pin["binding"] if pin.get("binding") else ""))
+    say("pinned:    %s %s (%s)" % (pin["repository"], pin["version"], pin["digest"]))
+    say("installed: %s%s" % (active or "-", "" if active in (None, pin["version"]) else "  (differs from the pin)"))
+    say("previous:  %s" % (out["previous"] or "-"))
+    say("releases:  %s" % (" ".join(out["releases"]) or "-"))
+    say("state:     format %s" % (record.get("state_version") if record.get("state_version") is not None else "-"))
+    say("config:    %s (%s)" % (env, "mode " + out["config"]["mode"] if out["config"]["mode"] else "missing"))
+    for unit, s in units.items():
+        say("unit:      %-40s %s, %s" % (unit, s["enabled"], s["active"]))
+    if record.get("operation"):
+        say("WARNING: an interrupted operation: %s (run it again, or: sos-adapter %s rollback)"
+            % (json.dumps(record["operation"]), instance))
+    return 0
+
+
+def cmd_logs(host, instance, args):
+    host.pin(instance)
+    units = host.record(instance).get("units", [])
+    if not units:
+        raise Refused("instance %s has no units installed" % instance)
+    argv = [os.environ.get("SOS_ADAPTER_JOURNALCTL", "journalctl"), "--no-pager"]
+    for unit in units:
+        argv += ["-u", unit]
+    # Only reading options reach journalctl (it has options that delete or rotate the journal).
+    passthrough = []
+    rest = list(args)
+    while rest:
+        arg = rest.pop(0)
+        if arg in ("-f", "--follow", "--no-hostname"):
+            passthrough.append(arg)
+        elif arg in ("-n", "--lines", "--since", "--until", "-o", "--output") and rest and \
+                re.match(r"^[A-Za-z0-9][A-Za-z0-9:. +-]{0,40}$", rest[0]):
+            passthrough += [arg, rest.pop(0)]
+        else:
+            raise Refused("logs: unsupported option %s (-n N, -f, --since T, --until T, -o FORMAT)" % arg)
+    if not any(a in ("-n", "--lines", "--since", "--until") for a in passthrough):
+        passthrough = ["-n", "100"] + passthrough
+    return subprocess.run(argv + passthrough).returncode
+
+
+def cmd_validate(host, instance, args):
+    pin = host.pin(instance)
+    problems = []
+    notes = []
+    if not os.path.exists(host.paths.trust_anchor(pin["repository"])):
+        problems.append("no trust anchor for %s: %s" % (pin["repository"], host.paths.trust_anchor(pin["repository"])))
+    active = host.active(instance)
+    if not active:
+        notes.append("not installed (sos-adapter %s install)" % instance)
+    else:
+        try:
+            package = host.package(instance, active)
+            if package.data["adapter"] != pin["adapter"]:
+                problems.append("installed adapter %s, the manifest pins %s" % (package.data["adapter"], pin["adapter"]))
+            if active != pin["version"]:
+                notes.append("installed %s, pinned %s (sos-adapter %s update plan)" % (active, pin["version"], instance))
+            if not cli_compatible(package.data):
+                problems.append("the installed %s does not support sos-adapter %s" % (active, VERSION))
+            problems += runtime_problems(package)
+            problems += host.env_problems(instance, package)
+            record = host.record(instance)
+            for name, rel, _ in package.units():
+                unit = unit_name(instance, name)
+                path = os.path.join(host.paths.units, unit)
+                text = render_unit(package, rel, instance, host.paths, pin.get("binding"))
+                if not os.path.exists(path):
+                    problems.append("%s is missing" % path)
+                elif open(path).read() != text:
+                    problems.append("%s was changed locally (the next switch writes it over)" % path)
+                problems += unit_problems(unit, text)
+            if record.get("operation"):
+                problems.append("an interrupted operation: %s" % json.dumps(record["operation"]))
+        except Refused as exc:
+            problems.append(str(exc))
+    if "--json" in args:
+        print(json.dumps({"instance": instance, "ok": not problems, "problems": problems, "notes": notes}, indent=2))
+    else:
+        for note in notes:
+            say("note: " + note)
+        for problem in problems:
+            say("PROBLEM: " + problem)
+        say("%s: %s" % (instance, "valid" if not problems else "%d problem(s)" % len(problems)))
+    return 0 if not problems else 1
+
+
+def cmd_check(host, instance, args):
+    """Read-only: what the manifest pins against what is installed, and whether the pinned release is real."""
+    pin = host.pin(instance)
+    active = host.active(instance)
+    release_ok = None
+    try:
+        check_release(host.github(), host.paths, pin)
+        release_ok = True
+    except Refused as exc:
+        release_ok = str(exc)
+    pending = active != pin["version"]
+    out = {"instance": instance, "installed": active, "pinned": pin["version"], "digest": pin["digest"],
+           "update": pending, "release": "verified" if release_ok is True else release_ok}
+    if "--json" in args:
+        print(json.dumps(out, indent=2))
+    else:
+        say("%s: installed %s, pinned %s%s" % (instance, active or "-", pin["version"],
+                                              " -> an update is pending (sos-adapter %s update plan)" % instance if pending else ""))
+        say("release:   %s v%s: %s" % (pin["repository"], pin["version"],
+                                       "signed, the pinned digest is in its SHA256SUMS" if release_ok is True else release_ok))
+    if release_ok is not True:
+        return 1
+    return EXIT_PENDING if pending else 0
+
+
+def cmd_plan(host, instance, args, offline=None):
+    """Read-only: download and check the pinned release in a temporary directory, print what apply would do."""
+    pin = host.pin(instance)
+    record = host.record(instance)
+    with tempfile.TemporaryDirectory(prefix="sos-adapter-plan-") as tmp:
+        os.chmod(tmp, 0o755)                 # the self-check runs unprivileged
+        _, package = prepare(host, instance, pin, tmp, offline)
+        active = host.active(instance)
+        lines = ["instance:  %s (%s) on host %s" % (instance, package.data["adapter"], host.deployment["host"]),
+                 "version:   %s -> %s (%s)" % (active or "none", package.version, pin["digest"]),
+                 "release:   %s v%s: signed by %s, digest verified, adapter.yaml valid" % (
+                     pin["repository"], pin["version"], signer_of(pin))]
+        lines += plan_lines(host, instance, pin, package, record)
+    if active == pin["version"]:
+        lines.append("nothing to do: %s is installed" % active)
+    if "--json" in args:
+        print(json.dumps({"instance": instance, "from": active, "to": pin["version"], "plan": lines}, indent=2))
+    else:
+        for line in lines:
+            say(line)
+    return 0
+
+
+def apply(host, instance, first, offline=None):
+    """install / update apply: download and check before anything changes, then the controlled switch; a failure
+    after the switch rolls back by itself when the old version reads the new state format."""
+    need_root(host.paths)
+    pin = host.pin(instance)
+    with Lock(host.paths):
+        record = host.record(instance)
+        active = host.active(instance)
+        if first and active and active != pin["version"]:
+            raise Refused("%s is installed (%s): sos-adapter %s update plan / update apply" % (instance, active, instance))
+        if not first and not active:
+            raise Refused("%s is not installed: sos-adapter %s install" % (instance, instance))
+        if record.get("adapter") and record["adapter"] != pin["adapter"]:
+            raise Refused("instance %s was adapter %s, the manifest pins %s: uninstall it first, or use another "
+                          "instance id" % (instance, record["adapter"], pin["adapter"]))
+        work = work_dir(host)
+        try:
+            archive, checked = prepare(host, instance, pin, work, offline)
+            plan_lines(host, instance, pin, checked, record)   # refuses an unreadable state
+            package = stage_adapter(archive, host.releases(instance), pin, pin["adapter"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        switch = Switch(host, instance, pin)
+        old_units = record.get("units", [])
+        if active == package.version:
+            units, changed = switch.install_units(package, old_units)
+            fresh = ensure_env(host, instance, package)
+            config = host.env_problems(instance, package)
+            if not config and not any(switch.snapshot(units)[u]["enabled"] for u in units):
+                switch.start(package, {}, True)
+            record.update({"adapter": pin["adapter"], "units": units})
+            host.save_record(instance, record)
+            say("%s %s is installed already%s" % (pin["adapter"], active, "; units rewritten: " + ", ".join(changed)
+                                                  if changed else ""))
+            return report_config(host, instance, fresh, config)
+        before = switch.snapshot(old_units)
+        timeout = package.data["state"].get("stop_timeout", 300)
+        record.update({"adapter": pin["adapter"], "operation": {"kind": "install" if first else "update",
+                                                                "from": active, "to": package.version,
+                                                                "previous": host.previous(instance),
+                                                                "units": before, "started": int(time.time())}})
+        host.save_record(instance, record)
+        say("switching %s: %s -> %s" % (instance, active or "none", package.version))
+        if old_units:
+            switch.stop(old_units, timeout)
+        fresh = ensure_env(host, instance, package)
+        failure = None
+        try:
+            units, changed, config_ok = switch.activate(package, before, old_units)
+            record["units"] = sorted(set(units) | set(old_units))
+            host.save_record(instance, record)
+            failure = switch.verify(package, before, config_ok)
+            record["units"] = units
+        except Refused as exc:
+            failure = [str(exc)]
+        if failure:
+            return fail_switch(host, switch, instance, record, active, package, before, old_units, failure, timeout)
+        record["state_version"] = package.data["state"]["version"]
+        record["operation"] = None
+        host.save_record(instance, record)
+        say("%s %s is the active version (it was: %s)" % (pin["adapter"], package.version, active or "none"))
+        return report_config(host, instance, fresh, host.env_problems(instance, package))
+
+
+def work_dir(host):
+    """An empty download and unpack directory; readable by the unprivileged self-check (a package holds no secret)."""
+    work = os.path.join(host.paths.cache, "work")
+    if os.path.lexists(work):
+        shutil.rmtree(work)
+    make_dirs(work, host.paths.cache)
+    return work
+
+
+def report_config(host, instance, fresh, problems):
+    if problems:
+        say("%s: %s; fill it in, then: sos-adapter %s install" % (
+            "the settings were made from the package's example" if fresh else "the settings are incomplete",
+            "; ".join(problems), instance))
+    return 0
+
+
+def fail_switch(host, switch, instance, record, old_version, package, before, old_units, failure, timeout):
+    say("the switch to %s failed: %s" % (package.version, "; ".join(failure)))
+    new_units = [unit_name(instance, n) for n, _, _ in package.units()]
+    switch.stop(sorted(set(new_units) | set(old_units)), timeout)
+    back = None
+    if old_version:
+        old = host.package(instance, old_version)
+        if package.data["state"]["version"] in old.data["state"]["reads"]:
+            back = old
+    if back is None:
+        record["operation"]["failed"] = failure
+        record["units"] = sorted(set(new_units) | set(old_units))
+        host.save_record(instance, record)
+        if old_version:
+            raise Refused("%s does not read the state format %d of %s: no automatic rollback; the units are stopped. "
+                          "Decide locally: fix and run update apply again, or restore the state and roll back"
+                          % (old_version, package.data["state"]["version"], package.version))
+        raise Refused("the first install failed; the units are stopped (sos-adapter %s status)" % instance)
+    units, _, config_ok = switch.activate(back, before, new_units)
+    # The failed version is not a rollback target: `previous` points where it pointed before the update.
+    previous = os.path.join(switch.dir, "previous")
+    was_previous = record["operation"].get("previous")
+    if was_previous:
+        link(os.path.join("releases", was_previous), previous)
+    elif os.path.lexists(previous):
+        os.remove(previous)
+    problems = switch.verify(back, before, config_ok)
+    record["units"] = units
+    record["operation"] = None if not problems else dict(record["operation"], failed=failure, rollback=problems)
+    host.save_record(instance, record)
+    if problems:
+        raise Refused("rolled back to %s, but it does not run either: %s" % (old_version, "; ".join(problems)))
+    raise Refused("rolled back to %s: it runs as before the update" % old_version)
+
+
+def cmd_rollback(host, instance, args):
+    need_root(host.paths)
+    host.pin(instance)
+    with Lock(host.paths):
+        record = host.record(instance)
+        active = host.active(instance)
+        target = args[0] if args and not args[0].startswith("-") else host.previous(instance)
+        if not active:
+            raise Refused("%s is not installed" % instance)
+        if not target:
+            raise Refused("there is no previous version of %s" % instance)
+        if target not in host.installed(instance):
+            raise Refused("%s %s is not installed (sos-adapter %s status)" % (instance, target, instance))
+        package = host.package(instance, target)
+        state = record.get("state_version")
+        if state is not None and state not in package.data["state"]["reads"]:
+            raise Refused("%s reads the state formats %s, the installed state is format %d: a rollback would lose it; "
+                          "restore the state first" % (target, package.data["state"]["reads"], state))
+        if target == active:
+            say("%s %s is the active version" % (instance, active))
+            return 0
+        pin = dict(host.pin(instance))
+        switch = Switch(host, instance, pin)
+        old_units = record.get("units", [])
+        before = switch.snapshot(old_units)
+        record["operation"] = {"kind": "rollback", "from": active, "to": target, "units": before,
+                               "started": int(time.time())}
+        host.save_record(instance, record)
+        switch.stop(old_units, package.data["state"].get("stop_timeout", 300))
+        units, _, config_ok = switch.activate(package, before, old_units)
+        problems = switch.verify(package, before, config_ok)
+        record["units"] = units
+        if problems:
+            record["operation"]["failed"] = problems
+            host.save_record(instance, record)
+            raise Refused("rolled back to %s, but: %s" % (target, "; ".join(problems)))
+        record["state_version"] = package.data["state"]["version"]
+        record["operation"] = None
+        host.save_record(instance, record)
+        say("%s %s is the active version (it was: %s)" % (instance, target, active))
+        return 0
+
+
+def cmd_uninstall(host, instance, args):
+    """Stop and remove the units and the program; the settings, the tokens and the state stay."""
+    need_root(host.paths)
+    with Lock(host.paths):
+        record = host.record(instance)
+        units = record.get("units", [])
+        switch = Switch(host, instance, host.deployment["instances"].get(instance, {}))
+        switch.stop(units, 300)
+        for unit in units:
+            host.systemd.run("disable", unit)
+            path = os.path.join(host.paths.units, unit)
+            if os.path.exists(path):
+                os.remove(path)
+        if units:
+            host.systemd.run("daemon-reload")
+        directory = host.paths.instance_dir(instance)
+        if os.path.isdir(directory):
+            shutil.rmtree(directory)
+        record.update({"units": [], "operation": None})
+        if os.path.exists(host.paths.record(instance)) or units:
+            host.save_record(instance, record)
+        say("%s uninstalled: the units and the program are removed" % instance)
+        kept = [host.paths.env_file(instance), os.path.join(host.paths.root or "/", "var", "lib", "sos-adapter-" + instance),
+                host.paths.record(instance)]
+        for path in kept:
+            if os.path.exists(path):
+                say("kept: %s (remove it by hand when it is no longer needed)" % path)
+        return 0
+
+
+# --- The CLI itself ---------------------------------------------------------------------------------------------------
+
+CLI_REQUIRED = ("sos-adapter", "VERSION", "schemas/adapter-v1.schema.json", "schemas/deployment-v1.schema.json")
+
+
+def cli_stage(host, archive, version):
+    releases = os.path.join(host.paths.cli, "releases")
+    dest = os.path.join(releases, version)
+    tmp = dest + ".tmp"
+    if os.path.lexists(tmp):
+        shutil.rmtree(tmp)
+    make_dirs(releases, host.paths.opt)
+    try:
+        files = unpack(archive, tmp, "sos-adapter-" + version)
+        for rel in CLI_REQUIRED:
+            if rel not in files:
+                raise Refused("the sos-adapter package lacks %s" % rel)
+        with open(os.path.join(tmp, "VERSION")) as handle:
+            if handle.read().strip() != version:
+                raise Refused("the sos-adapter package is not version %s" % version)
+        for rel in files:
+            os.chmod(os.path.join(tmp, rel), 0o755 if rel == "sos-adapter" else 0o644)
+        for base, dirs, _ in os.walk(tmp):
+            for d in dirs:
+                os.chmod(os.path.join(base, d), 0o755)
+        os.chmod(tmp, 0o755)
+        if os.path.isdir(dest):
+            if tree_digest(dest) != tree_digest(tmp):
+                raise Refused("%s differs from this package: an installed version is never changed" % dest)
+            shutil.rmtree(tmp)
+        else:
+            os.rename(tmp, dest)
+    except BaseException:
+        if os.path.lexists(tmp):
+            shutil.rmtree(tmp)
+        raise
+    return dest
+
+
+def cli_check_program(directory, version):
+    argv = [sys.executable, os.path.join(directory, "sos-adapter"), "--version"]
+    if os.geteuid() == 0:
+        nobody = pwd.getpwnam("nobody")
+        argv = ["setpriv", "--reuid=%d" % nobody.pw_uid, "--regid=%d" % nobody.pw_gid, "--clear-groups", "--"] + argv
+    done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                          timeout=CHECK_TIMEOUT, cwd="/", env={"PATH": "/usr/local/bin:/usr/bin:/bin"})
+    if done.returncode != 0 or done.stdout.strip() != "sos-adapter " + version:
+        raise Refused("the new sos-adapter does not run: %s" % done.stdout.strip()[:300])
+
+
+def cli_activate(host, version):
+    current = os.path.join(host.paths.cli, "current")
+    was = link_name(current)
+    if was != version:
+        link(os.path.join("releases", version), current)
+        if was:
+            link(os.path.join("releases", was), os.path.join(host.paths.cli, "previous"))
+    os.makedirs(os.path.dirname(host.paths.sbin), exist_ok=True)
+    target = os.path.join(host.paths.cli, "current", "sos-adapter")
+    if not os.path.islink(host.paths.sbin) or os.readlink(host.paths.sbin) != target:
+        link(target, host.paths.sbin)
+    return was
+
+
+def cmd_self(host, args):
+    if not args:
+        raise Refused("usage: sos-adapter self install | status | update check | update plan | update apply | rollback")
+    command, rest = args[0], args[1:]
+    if command == "install":
+        return self_install(host, rest)
+    if command == "status":
+        out = {"running": VERSION, "installed": link_name(os.path.join(host.paths.cli, "current")),
+               "previous": link_name(os.path.join(host.paths.cli, "previous")),
+               "releases": sorted(os.listdir(os.path.join(host.paths.cli, "releases")), key=_version_key)
+               if os.path.isdir(os.path.join(host.paths.cli, "releases")) else [],
+               "pinned": host.deployment["cli"]["version"], "host": host.conf["host"],
+               "deployment": host.conf["deployment"]}
+        if "--json" in rest:
+            print(json.dumps(out, indent=2))
+        else:
+            for key in ("running", "installed", "previous", "pinned", "host", "deployment"):
+                say("%-10s %s" % (key + ":", out[key] or "-"))
+            say("releases:  %s" % " ".join(out["releases"]))
+        return 0
+    if command == "update" and rest[:1] == ["check"]:
+        pin = host.deployment["cli"]
+        installed = link_name(os.path.join(host.paths.cli, "current"))
+        check_release(host.github(), host.paths, pin)
+        pending = installed != pin["version"]
+        say("sos-adapter: installed %s, pinned %s%s; release v%s signed, the pinned digest is in its SHA256SUMS" % (
+            installed or "-", pin["version"], " -> an update is pending" if pending else "", pin["version"]))
+        return EXIT_PENDING if pending else 0
+    if command == "update" and rest[:1] == ["plan"]:
+        pin = host.deployment["cli"]
+        with tempfile.TemporaryDirectory(prefix="sos-adapter-plan-") as tmp:
+            archive = download(host.github(), host.paths, pin, tmp)
+            files = unpack(archive, os.path.join(tmp, "package"), "sos-adapter-" + pin["version"])
+            missing = [r for r in CLI_REQUIRED if r not in files]
+            if missing:
+                raise Refused("the sos-adapter package lacks %s" % missing[0])
+            os.chmod(os.path.join(tmp, "package", "sos-adapter"), 0o755)
+        say("sos-adapter: %s -> %s (%s), signed by %s, digest verified" % (
+            link_name(os.path.join(host.paths.cli, "current")) or "none", pin["version"], pin["digest"], signer_of(pin)))
+        say("steps:     install it in %s/releases/%s, check that it runs, point current (and %s) at it; the "
+            "adapters are not touched" % (host.paths.cli, pin["version"], host.paths.sbin))
+        return 0
+    if command == "update" and rest[:1] == ["apply"]:
+        need_root(host.paths)
+        pin = host.deployment["cli"]
+        with Lock(host.paths):
+            work = work_dir(host)
+            try:
+                archive = download(host.github(), host.paths, pin, work)
+                dest = cli_stage(host, archive, pin["version"])
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+            cli_check_program(dest, pin["version"])
+            was = cli_activate(host, pin["version"])
+        say("sos-adapter %s is the active version (it was: %s)" % (pin["version"], was or "none"))
+        return 0
+    if command == "rollback":
+        need_root(host.paths)
+        with Lock(host.paths):
+            target = rest[0] if rest else link_name(os.path.join(host.paths.cli, "previous"))
+            if not target or not os.path.isdir(os.path.join(host.paths.cli, "releases", target)):
+                raise Refused("there is no such installed sos-adapter version: %s" % (target or "(no previous)"))
+            cli_check_program(os.path.join(host.paths.cli, "releases", target), target)
+            was = cli_activate(host, target)
+        say("sos-adapter %s is the active version (it was: %s)" % (target, was))
+        return 0
+    raise Refused("unknown: sos-adapter self %s" % " ".join(args))
+
+
+def self_install(host, args):
+    """The bootstrap: the host's settings, then this CLI's pinned release (downloaded, or --from DIR offline), checked
+    against the host's trust anchor like any other release."""
+    need_root(host.paths)
+    options = {}
+    rest = list(args)
+    while rest:
+        key = rest.pop(0)
+        if key not in ("--host", "--deployment", "--from", "--api") or not rest:
+            raise Refused("usage: sos-adapter self install --host HOST --deployment FILE [--from DIR] [--api URL]")
+        options[key[2:]] = rest.pop(0)
+    with Lock(host.paths):
+        if os.path.exists(host.paths.conf):
+            conf = read_conf(host.paths)
+            for key in ("host", "deployment", "api"):
+                if key in options and options[key] != conf.get(key):
+                    raise Refused("%s says %s=%s: change it by hand if that is intended" % (host.paths.conf, key, conf[key]))
+        else:
+            if not options.get("host") or not options.get("deployment"):
+                raise Refused("usage: sos-adapter self install --host HOST --deployment FILE [--from DIR] [--api URL]")
+            if not re.match(r"^[a-z][a-z0-9-]{0,31}$", options["host"]):
+                raise Refused("not a host id: %s" % options["host"])
+            if not os.path.isabs(options["deployment"]):
+                raise Refused("--deployment needs an absolute path")
+            lines = ["# sos-adapter: this host (README.md, \"Bootstrap\")", "host=" + options["host"],
+                     "deployment=" + options["deployment"]]
+            if options.get("api"):
+                lines.append("api=" + check_url(options["api"]))
+            os.makedirs(host.paths.etc, mode=0o755, exist_ok=True)
+            write_atomic(host.paths.conf, "\n".join(lines) + "\n")
+        host._conf = None
+        for directory, mode in ((host.paths.trust, 0o755), (host.paths.tokens, 0o700), (host.paths.instances_etc, 0o755)):
+            os.makedirs(directory, mode=mode, exist_ok=True)
+        pin = host.deployment["cli"]
+        work = work_dir(host)
+        try:
+            if options.get("from"):
+                archive = local_package(options["from"], pin, host.paths)
+            else:
+                archive = download(host.github(), host.paths, pin, work)
+            dest = cli_stage(host, archive, pin["version"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        cli_check_program(dest, pin["version"])
+        was = cli_activate(host, pin["version"])
+    say("sos-adapter %s is installed (%s -> %s)%s" % (pin["version"], host.paths.sbin,
+                                                     os.path.join(host.paths.cli, "current", "sos-adapter"),
+                                                     "" if was in (None, pin["version"]) else "; it was " + was))
+    return 0
+
+
+def cmd_manifest(args):
+    if args[:1] != ["validate"] or len(args) < 2:
+        raise Refused("usage: sos-adapter manifest validate FILE...")
+    bad = 0
+    for path in args[1:]:
+        try:
+            with open(path) as handle:
+                text = handle.read(MAX_MANIFEST + 1)
+            try:
+                kind = (yaml_load(text) or {}).get("schema")
+            except (YamlError, AttributeError):
+                kind = None
+            if kind == DEPLOYMENT_SCHEMA or (isinstance(kind, str) and kind.startswith("sos-adapter/deployment/")):
+                load_manifest(text, DEPLOYMENT_SCHEMA, path)
+            else:
+                check_adapter_semantics(load_manifest(text, ADAPTER_SCHEMA, path), path)
+            say("%s: valid" % path)
+        except (Refused, OSError) as exc:
+            say(str(exc))
+            bad += 1
+    return 1 if bad else 0
+
+
+INSTANCE_COMMANDS = ("install", "status", "logs", "validate", "update", "rollback", "uninstall")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip("\n"))
+        return 0 if argv else 2
+    if argv[0] == "--version":
+        print("sos-adapter " + VERSION)
+        return 0
+    try:
+        if argv[0] == "manifest":
+            return cmd_manifest(argv[1:])
+        host = Host()
+        if argv[0] == "list":
+            return cmd_list(host, argv[1:])
+        if argv[0] == "self":
+            return cmd_self(host, argv[1:])
+        instance = argv[0]
+        if not re.match(r"^[a-z][a-z0-9-]{0,31}$", instance) or len(argv) < 2 or argv[1] not in INSTANCE_COMMANDS:
+            raise Refused("usage: sos-adapter list | <instance> %s | self ... (sos-adapter --help)" % " | ".join(INSTANCE_COMMANDS))
+        command, rest = argv[1], argv[2:]
+        if command == "update":
+            offline = None
+            if "--from" in rest:
+                offline = rest[rest.index("--from") + 1] if rest.index("--from") + 1 < len(rest) else None
+                if not offline:
+                    raise Refused("--from needs a directory")
+            sub = rest[:1]
+            if sub == ["check"]:
+                return cmd_check(host, instance, rest[1:])
+            if sub == ["plan"]:
+                return cmd_plan(host, instance, rest[1:], offline)
+            if sub == ["apply"]:
+                return apply(host, instance, False, offline)
+            raise Refused("usage: sos-adapter %s update check | plan | apply" % instance)
+        if command == "install":
+            offline = rest[rest.index("--from") + 1] if "--from" in rest and rest.index("--from") + 1 < len(rest) else None
+            return apply(host, instance, True, offline)
+        return {"status": cmd_status, "logs": cmd_logs, "validate": cmd_validate, "rollback": cmd_rollback,
+                "uninstall": cmd_uninstall}[command](host, instance, rest)
+    except Refused as exc:
+        print("sos-adapter: %s" % exc, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("sos-adapter: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

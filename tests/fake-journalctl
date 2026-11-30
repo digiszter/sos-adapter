@@ -1,0 +1,3 @@
+#!/bin/sh
+# A journalctl for the tests: it prints its arguments.
+echo "journal: $*"

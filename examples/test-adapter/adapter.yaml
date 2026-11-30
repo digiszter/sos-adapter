@@ -1,0 +1,43 @@
+# sos-adapter's synthetic test adapter: it collects nothing. A run (units/run.service, on a timer) writes one line into
+# its spool, a daemon (units/serve.service) stays up. The tests and the host trials install, update and roll it back.
+schema: sos-adapter/adapter/v1
+adapter: sos-test.echo
+version: 0.1.0
+description: "sos-adapter's synthetic test adapter"
+compatibility:
+  cli:
+    min: 0.1.0
+    below: 1.0.0
+  api:
+    - function: test.echo
+      version: "1.0"
+runtime:
+  python: "3.8"
+  commands: [sh]
+files:
+  - path: bin/sos-echo
+    mode: "0755"
+  - path: units/run.service
+  - path: units/run.timer
+  - path: units/serve.service
+  - path: config/env.example
+check:
+  argv: ["{release}/bin/sos-echo", --version]
+  expect: sos-echo
+units:
+  - name: run.service
+    file: units/run.service
+  - name: run.timer
+    file: units/run.timer
+    enable: true
+  - name: serve.service
+    file: units/serve.service
+    enable: true
+config:
+  example: config/env.example
+  required: [SOS_TOKEN]
+  secrets: [SOS_TOKEN]
+state:
+  version: 1
+  reads: [1]
+  stop_timeout: 30

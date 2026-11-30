@@ -1,0 +1,8 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "sos-adapter's development dependencies: the CI's actions (pinned to commits) and its reference parsers (requirements-ci.txt). The CLI itself has none.",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests", ":disableDependencyDashboard"],
+  "enabledManagers": ["github-actions", "pip_requirements"],
+  "minimumReleaseAge": "14 days",
+  "automerge": false
+}

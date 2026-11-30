@@ -1,0 +1,8 @@
+# A second adapter host: the CLI only, no adapter yet. Every host has its own file; one repository holds them all.
+schema: sos-adapter/deployment/v1
+host: lab-vm
+cli:
+  repository: digiszter/sos-adapter
+  version: 0.1.0
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+instances: {}

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "The institution's adapter hosts (hosts/*.yaml): every released sos-adapter and adapter version moves with the sha256 of its package, read from GitHub's release API (private repositories too). No automerge, no deploy: a host applies a merged pin only when its operator runs sos-adapter there.",
+  "extends": [
+    ":disableDependencyDashboard"
+  ],
+  "enabledManagers": [
+    "custom.regex"
+  ],
+  "customDatasources": {
+    "sos-release": {
+      "defaultRegistryUrlTemplate": "https://api.github.com/repos/{{packageName}}/releases?per_page=100",
+      "format": "json",
+      "transformTemplates": [
+        "{\"releases\": [$[draft = false and prerelease = false].{\"version\": $replace(tag_name, /^v/, \"\"), \"releaseTimestamp\": published_at, \"digest\": assets[$contains(name, /\\.tar\\.gz$/)][0].digest}]}"
+      ]
+    }
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "A release pin of a deployment manifest: repository, version and digest on consecutive lines.",
+      "managerFilePatterns": [
+        "/^hosts/[a-z][a-z0-9-]*\\.yaml$/"
+      ],
+      "matchStrings": [
+        "repository: (?<packageName>[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)\\n\\s+version: (?<currentValue>\\d+\\.\\d+\\.\\d+)\\n\\s+digest: (?<currentDigest>sha256:[0-9a-f]{64})\\n"
+      ],
+      "datasourceTemplate": "custom.sos-release",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "A changed digest under the same version is not an update but tampering: only new versions.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "One pull request per released package and host: every host is updated on its own.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "additionalBranchPrefix": "{{replace '^hosts/|\\.yaml$' '' packageFile}}-",
+      "commitMessageSuffix": "on {{replace '^hosts/|\\.yaml$' '' packageFile}}",
+      "automerge": false
+    }
+  ],
+  "prBodyNotes": [
+    "Nothing is deployed by this merge. On the host: `git -C <clone> pull`, then `sos-adapter <instance> update plan` (or `sos-adapter self update plan`), read the release notes, then `update apply`."
+  ]
+}

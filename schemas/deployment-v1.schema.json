@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/digiszter/sos-adapter/schemas/deployment-v1.schema.json",
+  "title": "The deployment manifest of one adapter host (hosts/<host>.yaml in the institution's deployment repository), version 1",
+  "description": "What one host runs: the sos-adapter release and every adapter instance, each pinned to a released version and its package's sha256. The host reads its own file only (its `host` is the host id of /etc/sos-adapter/sos-adapter.conf); another or an unknown `schema` is refused.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "host", "cli", "instances"],
+  "properties": {
+    "schema": {"const": "sos-adapter/deployment/v1"},
+    "host": {"$ref": "#/$defs/id"},
+    "description": {"type": "string", "maxLength": 200},
+    "cli": {"$ref": "#/$defs/pin"},
+    "instances": {
+      "description": "The adapter instances of the host, by their local instance id (units sos-<id>_*, settings /etc/sos-adapter/instances/<id>/).",
+      "type": "object",
+      "maxProperties": 16,
+      "additionalProperties": false,
+      "patternProperties": {"^[a-z][a-z0-9-]{0,31}$": {"$ref": "#/$defs/instance"}}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+    "pin": {
+      "description": "A release pin: the GitHub repository, the version (its tag is v<version>) and the sha256 of its package (the .tar.gz named in its signed SHA256SUMS). Renovate moves the version and the digest together.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "version", "digest"],
+      "properties": {
+        "repository": {"type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$"},
+        "version": {"type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"},
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "signer": {
+          "description": "The principal of the release signature in the local trust anchor (default: release@<repository name>).",
+          "type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$"
+        }
+      }
+    },
+    "instance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adapter", "repository", "version", "digest"],
+      "properties": {
+        "adapter": {
+          "description": "The adapter type the package must declare (adapter.yaml `adapter`).",
+          "type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)+$"
+        },
+        "binding": {
+          "description": "The School OS binding the instance sends to, <function>/<binding instance> (adapters.<function>.<instance> in the School OS settings); the package must speak that function.",
+          "type": "string", "maxLength": 100, "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*/[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "repository": {"$ref": "#/$defs/pin/properties/repository"},
+        "version": {"$ref": "#/$defs/pin/properties/version"},
+        "digest": {"$ref": "#/$defs/pin/properties/digest"},
+        "signer": {"$ref": "#/$defs/pin/properties/signer"}
+      }
+    }
+  }
+}

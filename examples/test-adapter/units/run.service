@@ -1,0 +1,17 @@
+[Unit]
+Description=sos-adapter test adapter @INSTANCE@: one collection run
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+User=sos-@INSTANCE@
+StateDirectory=@STATE@
+EnvironmentFile=@CONFIG@
+Environment=SOS_BINDING=@BINDING@
+ExecStart=@RELEASE@/bin/sos-echo --run
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
