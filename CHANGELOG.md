@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.4
+
+The unit rules are an allowlist: a unit may use only the sections of its kind (`[Unit]`, `[Service]` or `[Timer]`,
+`[Install]`) and the keys and values listed in `UNIT_KEYS`; anything else refuses the package, and a key systemd adds
+later is refused until a CLI release allows it. Refused now among others: `SuccessAction=`, `FailureAction=`,
+`StartLimitAction=` and `JobTimeoutAction=` (a reboot or power-off of the host), `StandardInput=`/`StandardOutput=`/
+`StandardError=` to a file and `LoadCredential=` (opened as root), `BindPaths=`, `Slice=`, `Nice=`, `OOMScoreAdjust=`,
+`RefuseManualStop=`, `WakeSystem=`. `EnvironmentFile=` and `StateDirectory=` may name only the instance's own settings
+and state.
+
 ## 0.1.3
 
 The unit rules hold for the unit as systemd reads it (`DynamicUser=yes` followed by `DynamicUser=no` was accepted,
