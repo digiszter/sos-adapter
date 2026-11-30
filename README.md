@@ -194,4 +194,4 @@ refused.
 
 ## Licence
 
-See `LICENSE`.
+Copyright 2026 Frank Tamás. Licensed under the Apache License, Version 2.0 (`LICENSE`).
