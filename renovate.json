@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Development dependencies only (CI actions pinned to commits, the reference parsers of requirements-ci.txt); the CLI itself has none. Every update is merged automatically once CI passes.",
+  "description": "Development dependencies only (CI actions pinned to commits, the reference parsers of requirements-ci.txt); the CLI itself has none. Non-major updates merge themselves once CI passes; a major update waits for a person.",
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests",
@@ -44,6 +44,16 @@
       ],
       "groupName": "development dependencies",
       "groupSlug": "dev-deps"
+    },
+    {
+      "description": "A major (possibly breaking) update waits for a person's review.",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false,
+      "labels": [
+        "major-update"
+      ]
     }
   ]
 }
