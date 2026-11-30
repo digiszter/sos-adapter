@@ -98,7 +98,7 @@ class UnitRules(unittest.TestCase):
                 text = "[Service]\nDynamicUser=yes\nType=oneshot\nExecStart=/bin/true\n" + extra
                 self.assertNotEqual(cli.unit_problems("sos-echo_serve.service", text, OWN), [])
 
-    def test_the_review_case(self):
+    def test_a_success_action_that_reboots(self):
         text = "[Unit]\nSuccessAction=reboot\n[Service]\nDynamicUser=yes\nType=oneshot\nExecStart=/bin/true\n"
         self.assertIn("sos-echo_serve.service: SuccessAction= is not allowed in [Unit]",
                       cli.unit_problems("sos-echo_serve.service", text, OWN))
