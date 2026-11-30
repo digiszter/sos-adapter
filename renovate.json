@@ -4,5 +4,13 @@
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests", ":disableDependencyDashboard"],
   "enabledManagers": ["github-actions", "pip_requirements"],
   "minimumReleaseAge": "14 days",
-  "automerge": false
+  "automerge": false,
+  "packageRules": [
+    {
+      "description": "The workflows' Python (3.8 for the release and the lowest check) is the oldest supported one: raised by hand only.",
+      "matchManagers": ["github-actions"],
+      "matchDepNames": ["python"],
+      "enabled": false
+    }
+  ]
 }
