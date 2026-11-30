@@ -18,7 +18,6 @@ import io
 import os
 import re
 import sys
-import tarfile
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 CLI_FILES = ("sos-adapter", "VERSION", "README.md", "CHANGELOG.md", "LICENSE",
@@ -33,19 +32,61 @@ def cli_module(path=None):
     return module
 
 
+def _field(value, size):
+    """A numeric USTAR field: octal digits, zero padded, then a NUL (as Python 3.8's tarfile writes it)."""
+    text = "%0*o" % (size - 1, value)
+    if len(text) > size - 1:
+        raise SystemExit("a value does not fit into a tar header: %d" % value)
+    return text.encode("ascii") + b"\0"
+
+
+def _text(value, size):
+    data = value.encode("utf-8")
+    if len(data) > size:
+        raise SystemExit("a name does not fit into a tar header: %s" % value)
+    return data + b"\0" * (size - len(data))
+
+
+def _header(name, size, mode):
+    """One USTAR header of a regular file, written here byte by byte, so the archive does not depend on the Python
+    version that builds it (tarfile writes devmajor/devminor differently since 3.12)."""
+    prefix = ""
+    if len(name.encode("utf-8")) > 100:
+        # The shortest prefix that fits, as tarfile splits it.
+        parts = name.split("/")
+        for cut in range(1, len(parts)):
+            head, tail = "/".join(parts[:cut]), "/".join(parts[cut:])
+            if len(head.encode("utf-8")) <= 155 and len(tail.encode("utf-8")) <= 100:
+                prefix, name = head, tail
+                break
+        else:
+            raise SystemExit("a path is too long for a tar header: %s" % name)
+    head = (_text(name, 100) + _field(mode, 8) + _field(0, 8) + _field(0, 8) + _field(size, 12) + _field(0, 12)
+            + b" " * 8 + b"0" + b"\0" * 100 + b"ustar\0" + b"00" + _text("root", 32) + _text("root", 32)
+            + _field(0, 8) + _field(0, 8) + _text(prefix, 155) + b"\0" * 12)
+    check = ("%06o\0" % sum(head)).encode("ascii")
+    return head[:148] + check + head[155:]
+
+
+def tar_bytes(top, entries):
+    """entries: (relative path, bytes, mode). The uncompressed archive: sorted entries, owner root (0), mtime 0, then
+    two empty blocks and padding to a 10240-byte record, as tarfile does."""
+    out = io.BytesIO()
+    for rel, data, mode in sorted(entries):
+        out.write(_header(top + "/" + rel, len(data), mode))
+        out.write(data)
+        out.write(b"\0" * (-len(data) % 512))
+    out.write(b"\0" * 1024)
+    out.write(b"\0" * (-out.tell() % 10240))
+    return out.getvalue()
+
+
 def tarball(path, top, entries):
     """entries: (relative path, bytes, mode)."""
-    raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-        for rel, data, mode in sorted(entries):
-            info = tarfile.TarInfo(top + "/" + rel)
-            info.size, info.mode, info.mtime = len(data), mode, 0
-            info.uid = info.gid = 0
-            info.uname = info.gname = "root"
-            tar.addfile(info, io.BytesIO(data))
+    raw = tar_bytes(top, entries)
     with open(path, "wb") as handle:
         with gzip.GzipFile(filename="", mode="wb", fileobj=handle, mtime=0, compresslevel=9) as gz:
-            gz.write(raw.getvalue())
+            gz.write(raw)
     with open(path, "rb") as handle:
         return "sha256:" + hashlib.sha256(handle.read()).hexdigest()
 
