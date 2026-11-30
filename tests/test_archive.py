@@ -120,7 +120,8 @@ class Units(unittest.TestCase):
     def test_root_and_privileges(self):
         ok = "[Service]\nDynamicUser=yes\nExecStart=/x\n"
         self.assertEqual(cli.unit_problems("a.service", ok), [])
-        self.assertEqual(cli.unit_problems("a.service", "[Service]\nUser=sos-x\nExecStart=/x\n"), [])
+        # Without a dynamic user, User= would name an existing account: refused (no script of the package makes one).
+        self.assertNotEqual(cli.unit_problems("a.service", "[Service]\nUser=sos-x\nExecStart=/x\n"), [])
         self.assertEqual(cli.unit_problems("a.timer", "[Timer]\nOnCalendar=daily\n"), [])
         for text in ("[Service]\nExecStart=/x\n", "[Service]\nUser=root\nExecStart=/x\n",
                      "[Service]\nUser=0\nExecStart=/x\n", ok + "ExecStartPre=+/bin/sh\n", ok + "ExecStart=!/x\n",

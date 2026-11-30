@@ -452,7 +452,7 @@ class Refusals(HostCase):
     def test_a_unit_running_as_root(self):
         release = self.adapter("0.1.0", tag="root", files={
             "units/serve.service": "[Service]\nExecStart=@RELEASE@/bin/sos-echo --serve\n"})
-        self.refused(release, "runs as root")
+        self.refused(release, "no dynamic user")
 
     def test_a_root_user_even_with_a_dynamic_user(self):
         for setting in ("User=root", "User=0", "Group=root", "Group=0", "User=%u"):
@@ -460,6 +460,17 @@ class Refusals(HostCase):
                 "units/serve.service": "[Service]\nDynamicUser=yes\n%s\nExecStart=@RELEASE@/bin/sos-echo --serve\n"
                                        % setting})
             self.refused(release, "root")
+
+    def test_a_dynamic_user_switched_off_again(self):
+        release = self.adapter("0.1.0", tag="dyn-off", files={
+            "units/serve.service": "[Service]\nDynamicUser=yes\nDynamicUser=no\n"
+                                   "ExecStart=@RELEASE@/bin/sos-echo --serve\n"})
+        self.refused(release, "no dynamic user")
+
+    def test_a_unit_that_starts_a_unit_of_the_host(self):
+        release = self.adapter("0.1.0", tag="host-unit", files={
+            "units/run.timer": "[Timer]\nOnCalendar=daily\nUnit=apt-daily.service\n"})
+        self.refused(release, "Unit=apt-daily.service is not a unit of the package")
 
     def test_a_user_of_its_own_with_a_dynamic_user(self):
         self.pin(self.adapter("0.1.0", tag="own-user", files={

@@ -81,7 +81,7 @@
       }
     },
     "units": {
-      "description": "The systemd units, installed as sos-<instance>_<name>. Placeholders in the unit files: @INSTANCE@, @RELEASE@, @CONFIG@, @STATE@, @BINDING@.",
+      "description": "The systemd units, installed as sos-<instance>_<name>. Placeholders in the unit files: @INSTANCE@, @RELEASE@, @CONFIG@, @STATE@, @BINDING@. Every service runs under a dynamic user (DynamicUser=yes; User=/Group= absent or sos-@INSTANCE@), and a unit starts only the package's own units or a passive target (README.md, step 3).",
       "type": "array",
       "maxItems": 16,
       "items": {

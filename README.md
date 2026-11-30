@@ -122,9 +122,17 @@ sudo sos-adapter printers update apply
 2. Unpacks it without trusting the archive: one top directory, regular files only (no links, devices, absolute paths
    or `..`), size and count limits, only the files `adapter.yaml` lists, with the modes it gives (never setuid).
 3. Validates `adapter.yaml`: its schema version (an unknown or newer one is refused, with what to do), the adapter type
-   and the binding against the manifest, the CLI range, the host's runtime, the units (each service under a dynamic or
-   its own non-root user, never `User=`/`Group=` root even with `DynamicUser=yes`, no `+`/`!` command prefix, no
-   capabilities), the persistent state's format.
+   and the binding against the manifest, the CLI range, the host's runtime, the units, the persistent state's format.
+   The units are read the way systemd reads them (sections, comments, continued lines, the last assignment wins, an
+   empty one resets), and only that reading counts:
+   - every service runs under a dynamic user: the last `DynamicUser=` of its `[Service]` is yes, and its `User=` and
+     `Group=` are absent or `sos-<instance>` (an existing account named there would be used as it is, root too);
+   - no `+`/`!` command prefix, no `AmbientCapabilities=`, `SupplementaryGroups=`, `PermissionsStartOnly=` or
+     `PAMName=`;
+   - a unit starts nothing of the host's: its dependencies (`Wants=`, `Requires=`, `OnFailure=`, `Conflicts=`…) name the
+     package's own units or a passive target (`network-online.target` and the like), a timer triggers one of the
+     package's units, `Also=` names the package's units, and no unit takes another name (`Alias=`).
+   A line systemd would ignore (outside a section, a broken header) refuses the package.
 4. Runs the package's self-check (`check`) as `nobody`, with no settings. No script of the package runs as root:
    the CLI installs files and units declaratively.
 5. Switches in a controlled way: the timers are stopped first, a running collection (a oneshot service) gets up to
