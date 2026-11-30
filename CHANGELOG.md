@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5
+
+No change in the CLI. A merged change that bumps the version is released by the release workflow on `main`
+(README.md, "Releases").
+
 ## 0.1.4
 
 The unit rules are an allowlist: a unit may use only the sections of its kind (`[Unit]`, `[Service]` or `[Timer]`,
