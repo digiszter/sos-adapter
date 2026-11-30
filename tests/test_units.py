@@ -32,7 +32,8 @@ SERVICES = [
     (BASE + "DynamicUser=yes\nUser=daemon\n", False),
     (BASE + "DynamicUser=yes\nGroup=root\n", False),
     (BASE + "User=sos-echo\n", False),
-    (BASE + "DynamicUser=yes\n# DynamicUser=no\n[Unit]\nDynamicUser=yes\n", True),
+    (BASE + "DynamicUser=yes\n# DynamicUser=no\n", True),
+    (BASE + "DynamicUser=yes\n[Unit]\nDynamicUser=yes\n", False),
     ("[Unit]\nDynamicUser=yes\n[Service]\nExecStart=/bin/true\n", False),
     ("[service]\nDynamicUser=yes\nExecStart=/bin/true\n", False),
     ("DynamicUser=yes\n[Service]\nExecStart=/bin/true\n", False),
@@ -44,6 +45,20 @@ SERVICES = [
     (BASE + "DynamicUser=yes\nExecStartPre=-!/bin/true\n", False),
     (BASE + "DynamicUser=yes\nExecStartPost=@:+/bin/true x\n", False),
     (BASE + "DynamicUser=yes\nExecStopPost=\\\n+/bin/true\n", False),
+]
+
+# Keys and values that are refused although a dynamic user is set: each acts on the host (a reboot, a root-opened
+# file, another instance's secrets, the stop of the CLI) or on another unit.
+DANGEROUS = [
+    "[Unit]\nSuccessAction=reboot\n", "[Unit]\nFailureAction=poweroff\n", "[Unit]\nStartLimitAction=reboot-force\n",
+    "[Unit]\nJobTimeoutAction=reboot\n", "[Unit]\nRefuseManualStop=yes\n", "[Unit]\nUpholds=ssh.service\n",
+    "[Service]\nStandardOutput=file:/etc/cron.d/x\n", "[Service]\nStandardError=append:/root/x\n",
+    "[Service]\nStandardInput=file:/etc/shadow\n", "[Service]\nLoadCredential=k:/etc/shadow\n",
+    "[Service]\nEnvironmentFile=/etc/sos-adapter/instances/other/env\n", "[Service]\nStateDirectory=sos-adapter-other\n",
+    "[Service]\nBindPaths=/etc\n", "[Service]\nReadWritePaths=/etc\n", "[Service]\nSlice=system.slice\n",
+    "[Service]\nNice=-20\n", "[Service]\nOOMScoreAdjust=-1000\n", "[Service]\nType=forking\n",
+    "[Service]\nKillMode=none\n", "[Service]\nPAMName=login\n", "[Service]\nRootDirectory=/\n",
+    "[Service]\nExecSearchPath=/tmp\n", "[Install]\nWantedBy=ssh.service\n", "[X-Vendor]\nKey=1\n",
 ]
 
 OTHER = [
@@ -77,12 +92,28 @@ class UnitRules(unittest.TestCase):
                 problems = cli.unit_problems(name, text, OWN)
                 self.assertEqual(problems == [], accepted, problems)
 
+    def test_keys_that_act_on_the_host(self):
+        for extra in DANGEROUS:
+            with self.subTest(extra=extra):
+                text = "[Service]\nDynamicUser=yes\nType=oneshot\nExecStart=/bin/true\n" + extra
+                self.assertNotEqual(cli.unit_problems("sos-echo_serve.service", text, OWN), [])
+
+    def test_the_review_case(self):
+        text = "[Unit]\nSuccessAction=reboot\n[Service]\nDynamicUser=yes\nType=oneshot\nExecStart=/bin/true\n"
+        self.assertIn("sos-echo_serve.service: SuccessAction= is not allowed in [Unit]",
+                      cli.unit_problems("sos-echo_serve.service", text, OWN))
+
+    def test_the_instance_own_settings_and_state(self):
+        text = ("[Service]\nDynamicUser=yes\nExecStart=/bin/true\nEnvironmentFile=-/etc/sos-adapter/instances/echo/env\n"
+                "StateDirectory=sos-adapter-echo\nStandardOutput=journal\n")
+        self.assertEqual(cli.unit_problems("sos-echo_serve.service", text, OWN), [])
+
     def test_the_example_units(self):
         package = os.path.join(os.path.dirname(cli.__file__), "examples", "test-adapter", "units")
         for name in os.listdir(package):
             with open(os.path.join(package, name)) as handle:
                 text = handle.read().replace("@INSTANCE@", "echo").replace("@RELEASE@", "/opt/r") \
-                    .replace("@CONFIG@", "/etc/e").replace("@STATE@", "sos-adapter-echo").replace("@BINDING@", "b")
+                    .replace("@CONFIG@", "/etc/sos-adapter/instances/echo/env").replace("@STATE@", "sos-adapter-echo").replace("@BINDING@", "b")
             self.assertEqual(cli.unit_problems("sos-echo_" + name, text, OWN), [], name)
 
 

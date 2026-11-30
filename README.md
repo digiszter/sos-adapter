@@ -113,8 +113,10 @@ What `update apply` (and `install`) guarantees:
   files `adapter.yaml` lists, never setuid.
 - `adapter.yaml` is validated: schema version (unknown versions are refused), type and binding, CLI range, runtime,
   units, state format.
-- No package script runs as root. Units are installed declaratively and must run under a systemd dynamic user; units
-  that could gain privileges or start units outside the package are refused.
+- No package script runs as root. Units are installed declaratively and must run under a systemd dynamic user. Unit
+  files are read as systemd reads them and may use only an allowlist of keys and values (`UNIT_KEYS` in the script):
+  units that could gain privileges, act on the host (a reboot or power-off action, a file opened as root) or start
+  units outside the package are refused.
 - The switch is controlled: timers stop first, a running collection may finish (`state.stop_timeout`), then services
   stop; units are restored to their previous enabled/running state afterwards.
 - If the new version's units fail and the old version can read the state, the CLI rolls back automatically.
