@@ -447,7 +447,7 @@ class Refusals(HostCase):
                      adapter="other.type")
 
     def test_a_binding_the_package_does_not_speak(self):
-        self.refused(self.good, "the package does not speak print.counters", binding="print.counters/main")
+        self.refused(self.good, "the package does not speak example.counters", binding="example.counters/main")
 
     def test_a_unit_running_as_root(self):
         release = self.adapter("0.1.0", tag="root", files={

@@ -2,8 +2,8 @@
 
 ## 0.1.3
 
-The unit rules hold for the unit as systemd reads it (review finding: `DynamicUser=yes` followed by `DynamicUser=no`
-was accepted, and systemd ran the service as root):
+The unit rules hold for the unit as systemd reads it (`DynamicUser=yes` followed by `DynamicUser=no` was accepted,
+and systemd ran the service as root):
 
 - A unit file is parsed the way systemd parses it: sections, comments, continued lines, the last assignment wins, an
   empty assignment resets. A line systemd would ignore refuses the package.
@@ -18,7 +18,7 @@ was accepted, and systemd ran the service as root):
 
 ## 0.1.2
 
-Fixes of the safety rules found in review:
+Fixes of the safety rules:
 
 - A service with `User=` or `Group=` root (`root`, `0`, `%u`, `%U`) is refused even with `DynamicUser=yes`: systemd
   runs it as root when the user exists.

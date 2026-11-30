@@ -11,10 +11,10 @@ from fakes import REPO, cli, read
 
 ADAPTER = cli.yaml_load(read(os.path.join(REPO, "examples", "test-adapter", "adapter.yaml")))
 DEPLOYMENT = {
-    "schema": "sos-adapter/deployment/v1", "host": "lan-1",
+    "schema": "sos-adapter/deployment/v1", "host": "host-1",
     "cli": {"repository": "digiszter/sos-adapter", "version": "0.1.0", "digest": "sha256:" + "a" * 64},
-    "instances": {"printers": {"adapter": "konica-minolta.print-counters", "binding": "print.counters/main",
-                               "repository": "digiszter/adapter-konica-minolta", "version": "1.1.0",
+    "instances": {"counters": {"adapter": "example.counters", "binding": "example.counters/main",
+                               "repository": "example-org/adapter-example", "version": "1.1.0",
                                "digest": "sha256:" + "b" * 64}},
 }
 
@@ -34,7 +34,7 @@ def changed(base, path, value):
 BAD_ADAPTERS = {
     "no schema": (("schema",), KeyError),
     "an unknown key": (("extra",), 1),
-    "a bad type id": (("adapter",), "Konica"),
+    "a bad type id": (("adapter",), "Example"),
     "a bad version": (("version",), "1.0"),
     "a leading zero": (("version",), "01.0.0"),
     "a path with ..": (("files", 0, "path"), "../cli/sos-adapter"),
@@ -52,15 +52,15 @@ BAD_ADAPTERS = {
 }
 BAD_DEPLOYMENTS = {
     "an unknown key": (("extra",), 1),
-    "a bad host": (("host",), "Lan_1"),
+    "a bad host": (("host",), "Host_1"),
     "no cli": (("cli",), KeyError),
     "a bad digest": (("cli", "digest"), "sha256:abc"),
     "a sha1 digest": (("cli", "digest"), "sha1:" + "a" * 40),
     "a bad repository": (("cli", "repository"), "https://github.com/x/y"),
-    "a bad instance id": (("instances", "Bad_Id"), DEPLOYMENT["instances"]["printers"]),
-    "an instance without adapter": (("instances", "printers", "adapter"), KeyError),
-    "a bad binding": (("instances", "printers", "binding"), "print.counters"),
-    "an unknown instance key": (("instances", "printers", "host"), "x"),
+    "a bad instance id": (("instances", "Bad_Id"), DEPLOYMENT["instances"]["counters"]),
+    "an instance without adapter": (("instances", "counters", "adapter"), KeyError),
+    "a bad binding": (("instances", "counters", "binding"), "example.counters"),
+    "an unknown instance key": (("instances", "counters", "host"), "x"),
 }
 
 

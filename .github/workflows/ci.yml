@@ -1,5 +1,5 @@
 # The CLI's check on every pull request and on main: ./ci.sh (the version, the manifests, the tests) on Python 3.8,
-# the oldest one supported (an Ubuntu 20.04 LAN machine), and on a current Python 3, which also checks the YAML subset
+# the oldest one supported (e.g. Ubuntu 20.04), and on a current Python 3, which also checks the YAML subset
 # and the schema validator against PyYAML and jsonschema, builds the release package and lints the shell script; then
 # the host trial as root with the runner's real systemd. A tag runs release.yml only. Every action is pinned to a commit.
 name: ci

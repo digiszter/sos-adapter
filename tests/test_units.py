@@ -116,7 +116,7 @@ class SystemdAgrees(unittest.TestCase):
                     self.assertTrue(line and "transient non-root user" in line[0], done.stdout)
                 checked += 1
             self.assertGreater(checked, 5)
-            # The judge sees the review's case as root, and the CLI refuses it.
+            # systemd runs DynamicUser=yes followed by DynamicUser=no as root, and the CLI refuses it.
             path = os.path.join(tmp, "sos-echo_root.service")
             text = BASE + "DynamicUser=yes\nDynamicUser=no\n"
             with open(path, "w") as handle:

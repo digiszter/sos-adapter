@@ -10,7 +10,7 @@ class Parses(unittest.TestCase):
         text = """---
 # a comment
 schema: sos-adapter/deployment/v1   # a trailing comment
-host: lan-1
+host: host-1
 empty: {}
 none: []
 cli:
@@ -33,7 +33,7 @@ quoted: "a \\"q\\" \\\\ b"
 url: https://example.org/a#b
 """
         self.assertEqual(cli.yaml_load(text), {
-            "schema": "sos-adapter/deployment/v1", "host": "lan-1", "empty": {}, "none": [],
+            "schema": "sos-adapter/deployment/v1", "host": "host-1", "empty": {}, "none": [],
             "cli": {"repository": "digiszter/sos-adapter", "version": "0.1.0"},
             "items": [{"path": "bin/a", "mode": "0755"}, {"path": "it's"}, "plain"],
             "flow": ["{release}/bin/x", "--version", 3, True],

@@ -28,7 +28,7 @@
           "properties": {"min": {"$ref": "#/$defs/semver"}, "below": {"$ref": "#/$defs/semver"}}
         },
         "api": {
-          "description": "The School OS integration functions (D-24) the adapter speaks, with their contract version MAJOR.MINOR.",
+          "description": "The School OS integration functions the adapter speaks, with their contract version MAJOR.MINOR.",
           "type": "array",
           "maxItems": 16,
           "items": {
