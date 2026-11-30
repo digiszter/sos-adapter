@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.3
+
+The unit rules hold for the unit as systemd reads it (review finding: `DynamicUser=yes` followed by `DynamicUser=no`
+was accepted, and systemd ran the service as root):
+
+- A unit file is parsed the way systemd parses it: sections, comments, continued lines, the last assignment wins, an
+  empty assignment resets. A line systemd would ignore refuses the package.
+- Every service needs a dynamic user: the last `DynamicUser=` of `[Service]` is yes, and `User=`/`Group=` are absent or
+  `sos-<instance>`. A service without a dynamic user (a static `User=` included) is refused: no script of the package
+  can make an account, so it would name an existing one.
+- `SupplementaryGroups=` and `PAMName=` are refused too, as were `AmbientCapabilities=` and `PermissionsStartOnly=`.
+- A unit starts nothing of the host's: dependencies name the package's own units or a passive target, a timer's
+  `Unit=` and `[Install] Also=` name the package's units, `Alias=` is refused.
+- Where `systemd-analyze security --offline` exists (CI), the tests have systemd confirm that every accepted service
+  runs under a transient non-root user.
+
 ## 0.1.2
 
 Fixes of the safety rules found in review:
