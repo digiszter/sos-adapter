@@ -167,9 +167,11 @@ Renovate updates version and digest together (`examples/deployment/renovate.json
 
 ## Releases
 
-Tag `vX.Y.Z` on `main` once `VERSION`, the script's `VERSION` and the top `CHANGELOG.md` entry agree. The release
-workflow builds a reproducible archive (`./ci.sh dist`), signs `SHA256SUMS` with an SSH key and publishes
-`sos-adapter-X.Y.Z.tar.gz`, `SHA256SUMS` and `SHA256SUMS.sig`. Published versions are never replaced.
+A pull request releases by bumping the version: `VERSION`, the script's `VERSION` and the top `CHANGELOG.md` entry.
+When it is merged, the release workflow on `main` builds a reproducible archive (`./ci.sh dist`), signs `SHA256SUMS`
+with an SSH key, tags the commit `vX.Y.Z` and publishes `sos-adapter-X.Y.Z.tar.gz`, `SHA256SUMS` and `SHA256SUMS.sig`.
+A push to `main` whose version is released already does nothing. Pushing the tag `vX.Y.Z` of a commit on `main` by hand
+releases the same way. Each version is released once and never replaced.
 
 Verify a release:
 
