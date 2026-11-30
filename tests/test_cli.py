@@ -174,6 +174,52 @@ class Lifecycle(HostCase):
         self.assertEqual(self.systemd()[self.unit("serve.service")]["active"], "inactive")
         self.assertIn("an interrupted operation", self.sos(self.INSTANCE, "status", expect=0).stdout)
 
+    def test_a_failed_switch_bars_a_rollback_to_a_version_that_cannot_read_its_state(self):
+        self.install_running(self.adapter("0.1.0"))
+        self.pin(self.adapter("0.2.0", tag="broken2", files=BROKEN, edit=state_v2))
+        self.sos(self.INSTANCE, "update", "apply", expect=1)
+        status = json.loads(self.sos(self.INSTANCE, "status", "--json").stdout)
+        self.assertEqual((status["state_version"], status["state_formats"]), (1, [1, 2]))
+        # 0.2.0 started and may have written format 2: 0.1.0 (reads 1) is not started again.
+        done = self.unchanged(lambda: self.sos(self.INSTANCE, "rollback", expect=1))
+        self.assertIn("the installed state may be in format 2", done.stdout)
+        self.assertIn("rollback 0.1.0 --state-format N", done.stdout)
+        self.unchanged(lambda: self.sos(self.INSTANCE, "rollback", "0.1.0", "--state-format", "2", expect=1))
+        self.unchanged(lambda: self.sos(self.INSTANCE, "rollback", "0.1.0", "--state-format", "x", expect=1))
+        # The operator restored the state by hand and says so.
+        done = self.sos(self.INSTANCE, "rollback", "0.1.0", "--state-format", "1", expect=0)
+        self.assertIn("the state is in format 1", done.stdout)
+        self.assertEqual(self.current(), "0.1.0")
+        self.assertEqual(self.systemd()[self.unit("serve.service")]["active"], "active")
+        status = json.loads(self.sos(self.INSTANCE, "status", "--json").stdout)
+        self.assertEqual((status["state_version"], status["state_formats"], status["operation"]), (1, [1], None))
+
+    def test_a_declared_state_format_is_kept_only_when_the_rollback_goes_ahead(self):
+        self.install_running(self.adapter("0.1.0"))
+        self.pin(self.adapter("0.2.0", tag="broken2", files=BROKEN, edit=state_v2))
+        self.sos(self.INSTANCE, "update", "apply", expect=1)
+        # Someone started the failed version's timer by hand, and it does not stop.
+        self.set_unit(self.unit("run.timer"), stuck=True, active="active")
+        before = tree(self.root)
+        self.sos(self.INSTANCE, "rollback", "0.1.0", "--state-format", "1", expect=1)
+        self.assertEqual(tree(self.root), before)
+        status = json.loads(self.sos(self.INSTANCE, "status", "--json").stdout)
+        self.assertEqual((status["state_formats"], status["operation"]["to"]), ([1, 2], "0.2.0"))
+
+    def test_a_fixed_release_after_a_failed_switch_must_read_its_state(self):
+        self.install_running(self.adapter("0.1.0"))
+        self.pin(self.adapter("0.2.0", tag="broken2", files=BROKEN, edit=state_v2))
+        self.sos(self.INSTANCE, "update", "apply", expect=1)
+        # A fix that reads format 1 only would lose what 0.2.0 may have written.
+        self.pin(self.adapter("0.2.1", tag="reads1"))
+        done = self.unchanged(lambda: self.sos(self.INSTANCE, "update", "plan", expect=1))
+        self.assertIn("may be in format 2", done.stdout)
+        self.pin(self.adapter("0.2.2", tag="reads12", edit=state_v2))
+        self.sos(self.INSTANCE, "update", "apply", expect=0)
+        self.assertEqual(self.systemd()[self.unit("serve.service")]["active"], "active")
+        status = json.loads(self.sos(self.INSTANCE, "status", "--json").stdout)
+        self.assertEqual((status["state_formats"], status["operation"]), ([2], None))
+
     def test_state_formats_bound_updates_and_rollbacks(self):
         self.install_running(self.adapter("0.1.0"))
         self.pin(self.adapter("0.2.0", tag="state2", edit=state_v2))
@@ -206,6 +252,69 @@ class Lifecycle(HostCase):
         calls = [" ".join(c) for c in self.calls()]
         timer, service = calls.index("stop sos-echo_run.timer"), calls.index("stop sos-echo_run.service")
         self.assertLess(timer, service)
+        self.assertEqual(self.current(), "0.2.0")
+
+    def test_a_unit_that_does_not_stop_refuses_the_update(self):
+        self.install_running(self.adapter("0.1.0"))
+        self.pin(self.adapter("0.2.0"))
+        self.set_unit(self.unit("serve.service"), stuck=True)
+        done = self.sos(self.INSTANCE, "update", "apply", expect=1)
+        self.assertIn("sos-echo_serve.service is active after systemctl stop (exit 1", done.stdout)
+        self.assertIn("nothing was switched, the units run as before", done.stdout)
+        self.assertEqual(self.current(), "0.1.0")
+        units = self.systemd()
+        self.assertEqual(units[self.unit("run.timer")]["active"], "active")
+        self.assertEqual(units[self.unit("serve.service")]["active"], "active")
+        status = json.loads(self.sos(self.INSTANCE, "status", "--json").stdout)
+        self.assertEqual((status["installed"], status["operation"], status["state_formats"]), ("0.1.0", None, [1]))
+
+    def test_a_timer_that_does_not_stop_refuses_the_update(self):
+        self.install_running(self.adapter("0.1.0"))
+        self.pin(self.adapter("0.2.0"))
+        self.set_unit(self.unit("run.timer"), stuck=True)
+        done = self.sos(self.INSTANCE, "update", "apply", expect=1)
+        self.assertIn("sos-echo_run.timer is active after systemctl stop", done.stdout)
+        self.assertEqual(self.current(), "0.1.0")
+        # The timer did not stop: the services were not even touched.
+        self.assertNotIn(["stop", self.unit("serve.service")], self.calls())
+
+    def test_a_unit_that_does_not_stop_refuses_the_rollback_and_the_uninstall(self):
+        self.install_running(self.adapter("0.1.0"))
+        self.pin(self.adapter("0.2.0"))
+        self.sos(self.INSTANCE, "update", "apply", expect=0)
+        self.set_unit(self.unit("serve.service"), stuck=True)
+        before = tree(self.root)
+        done = self.sos(self.INSTANCE, "rollback", expect=1)
+        self.assertIn("nothing was rolled back", done.stdout)
+        self.assertEqual(tree(self.root), before)
+        done = self.sos(self.INSTANCE, "uninstall", expect=1)
+        self.assertIn("nothing was removed", done.stdout)
+        self.assertEqual(tree(self.root), before)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "etc", "systemd", "system", self.unit("serve.service"))))
+        self.assertEqual(self.systemd()[self.unit("run.timer")]["active"], "active")
+
+    def test_a_failed_version_that_does_not_stop_is_not_rolled_back(self):
+        self.install_running(self.adapter("0.1.0"))
+        self.pin(self.adapter("0.2.0", tag="broken", files=BROKEN))
+        # The timer stops for the switch, then no more.
+        self.set_unit(self.unit("run.timer"), stuck=True, stop_ok=1)
+        done = self.sos(self.INSTANCE, "update", "apply", expect=1)
+        self.assertIn("0.2.0 could not be stopped", done.stdout)
+        self.assertIn("no rollback", done.stdout)
+        self.assertEqual(self.current(), "0.2.0")
+        status = json.loads(self.sos(self.INSTANCE, "status", "--json").stdout)
+        self.assertIsNotNone(status["operation"])
+
+    def test_a_stop_that_exits_nonzero_but_stops_goes_ahead(self):
+        self.install_running(self.adapter("0.1.0"))
+        self.pin(self.adapter("0.2.0"))
+        # A systemctl whose stop stops the unit and still exits 1.
+        wrapper = os.path.join(self.tmp, "systemctl-exit1")
+        self.write(wrapper, "#!/bin/sh\n'%s' \"$@\"\ncode=$?\n[ \"$1\" = stop ] && exit 1\nexit $code\n"
+                   % self.env["SOS_ADAPTER_SYSTEMCTL"], 0o755)
+        self.env["SOS_ADAPTER_SYSTEMCTL"] = wrapper
+        done = self.sos(self.INSTANCE, "update", "apply", expect=0)
+        self.assertIn("note: systemctl stop sos-echo_serve.service: exit 1, but it is inactive", done.stdout)
         self.assertEqual(self.current(), "0.2.0")
 
     def test_one_operation_at_a_time(self):
@@ -344,6 +453,19 @@ class Refusals(HostCase):
         release = self.adapter("0.1.0", tag="root", files={
             "units/serve.service": "[Service]\nExecStart=@RELEASE@/bin/sos-echo --serve\n"})
         self.refused(release, "runs as root")
+
+    def test_a_root_user_even_with_a_dynamic_user(self):
+        for setting in ("User=root", "User=0", "Group=root", "Group=0", "User=%u"):
+            release = self.adapter("0.1.0", tag="root-" + setting.replace("=", "-").replace("%", "pct"), files={
+                "units/serve.service": "[Service]\nDynamicUser=yes\n%s\nExecStart=@RELEASE@/bin/sos-echo --serve\n"
+                                       % setting})
+            self.refused(release, "root")
+
+    def test_a_user_of_its_own_with_a_dynamic_user(self):
+        self.pin(self.adapter("0.1.0", tag="own-user", files={
+            "units/serve.service": "[Service]\nDynamicUser=yes\nUser=sos-echo\nGroup=sos-echo\n"
+                                   "ExecStart=@RELEASE@/bin/sos-echo --serve\n"}))
+        self.sos(self.INSTANCE, "install", expect=0)
 
     def test_a_privileged_command_prefix(self):
         release = self.adapter("0.1.0", tag="plus", files={

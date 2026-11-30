@@ -3,7 +3,8 @@
 
 A oneshot service never stays active; a test makes one "activating" until a time (a running collection) by writing
 {"units": {"<unit>": {"active": "activating", "until": <epoch>}}}. A simple service whose program has `BROKEN = True`
-fails right after its start, as a broken release would.
+fails right after its start, as a broken release would. A unit with {"stuck": true} does not stop (systemctl stop
+exits 1, it stays as it is) after its first `stop_ok` stops.
 """
 
 import json
@@ -98,7 +99,13 @@ def main(argv):
             code = code or start(state, unit)
         elif verb == "stop":
             entry = state["units"].get(unit)
+            if entry and entry.get("stuck") and entry.get("stop_ok", 0) <= 0:
+                print("Job for %s canceled." % unit, file=sys.stderr)
+                code = code or 1
+                continue
             if entry:
+                if entry.get("stuck"):
+                    entry["stop_ok"] -= 1
                 entry["active"] = "inactive"
                 entry.pop("until", None)
         else:

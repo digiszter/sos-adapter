@@ -22,7 +22,7 @@ sos-adapter <instance> validate               the installation against its packa
 sos-adapter <instance> update check           read-only: the pin against the installed version, the release verified
 sos-adapter <instance> update plan            read-only: the pinned release downloaded, verified and checked; what apply would do
 sos-adapter <instance> update apply           the controlled switch to the pinned version
-sos-adapter <instance> rollback [VERSION]     back to the previous (or an installed) version
+sos-adapter <instance> rollback [VERSION] [--state-format N]   back to the previous (or an installed) version
 sos-adapter <instance> uninstall              the units and the program removed; the settings and the state stay
 sos-adapter self install --host H --deployment FILE [--from DIR] [--api URL]   the bootstrap
 sos-adapter self status | update check | update plan | update apply | rollback  the CLI's own version
@@ -123,19 +123,26 @@ sudo sos-adapter printers update apply
    or `..`), size and count limits, only the files `adapter.yaml` lists, with the modes it gives (never setuid).
 3. Validates `adapter.yaml`: its schema version (an unknown or newer one is refused, with what to do), the adapter type
    and the binding against the manifest, the CLI range, the host's runtime, the units (each service under a dynamic or
-   its own non-root user, no `+`/`!` command prefix, no capabilities), the persistent state's format.
+   its own non-root user, never `User=`/`Group=` root even with `DynamicUser=yes`, no `+`/`!` command prefix, no
+   capabilities), the persistent state's format.
 4. Runs the package's self-check (`check`) as `nobody`, with no settings. No script of the package runs as root:
    the CLI installs files and units declaratively.
 5. Switches in a controlled way: the timers are stopped first, a running collection (a oneshot service) gets up to
-   `state.stop_timeout` seconds to end, then the services stop; the `current` link moves in one step, the units are
+   `state.stop_timeout` seconds to end, then the services stop. A unit still running after its stop (whatever
+   `systemctl` answered) refuses the switch: what was stopped is started again and nothing else changes. Then the
+   `current` link moves in one step, the units are
    rendered, `daemon-reload`, and every unit is put back as it was (enabled or not, running or not). An operator's
    switched-off timer stays off.
 6. Checks that the units that ran before run again. If not, and the old version reads the state format the new one
    writes, it rolls back by itself: the old version, its units, their former state. If the old version cannot read
-   it, the units stay stopped and it says what to decide.
+   it, the units stay stopped and it says what to decide. If the failed version's units cannot be stopped, nothing
+   else happens.
 
-`rollback` switches back the same way, to `previous` or a named installed version, only if that version reads the
-installed state's format. `uninstall` removes the units and the program; the settings, the token, the state and the
+The record keeps the state's possible formats: the format of the last version that ran, and the format of every
+version whose units were started since then and did not run as they should (it may have converted the state before
+it failed). `rollback` switches back the same way, to `previous` or a named installed version, only if that version
+reads every possible format. After restoring or checking the state by hand, `rollback VERSION --state-format N`
+records the format it is in (a format the target reads). `uninstall` removes the units and the program; the settings, the token, the state and the
 record stay (removed by hand when no longer needed). Nothing ever deletes the settings, a token or a spool.
 
 The CLI updates itself the same way (`self update check | plan | apply`, `self rollback`), from its own repository and
@@ -162,8 +169,8 @@ Every adapter release carries one `adapter.yaml` at the top of its package (`<na
 | `config` | the settings file's example and the keys that must be filled in (`required`) or are secrets (`secrets`) |
 | `state` | the persistent state's format: the one this release writes (`version`), the ones it reads (`reads`), and `stop_timeout` |
 
-The state contract is what makes a rollback safe: an update needs the installed state's format in the new release's
-`reads`, a rollback (and the automatic one) in the old release's.
+The state contract is what makes a rollback safe: an update needs the installed state's possible formats in the new
+release's `reads`, a rollback (and the automatic one) in the old release's.
 
 ## The deployment manifest: `hosts/<host>.yaml`
 

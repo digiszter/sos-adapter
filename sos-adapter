@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 ADAPTER_SCHEMA = "sos-adapter/adapter/v1"
 DEPLOYMENT_SCHEMA = "sos-adapter/deployment/v1"
 SCHEMA_FILES = {ADAPTER_SCHEMA: "adapter-v1.schema.json", DEPLOYMENT_SCHEMA: "deployment-v1.schema.json"}
@@ -957,6 +957,9 @@ def render_unit(package, rel, instance, paths, binding):
 _PRIVILEGED = re.compile(r"^(?:Exec(?:Start|StartPre|StartPost|Stop|StopPost|Reload|Condition))\s*=\s*[@:\-]*[+!]")
 
 
+ROOT_IDS = ("root", "0", "%u", "%U")
+
+
 def unit_problems(name, text):
     """The adapter's own code never runs as root: a service has DynamicUser= or a non-root User=, no privileged
     Exec prefix (+, !) and no capabilities."""
@@ -972,9 +975,15 @@ def unit_problems(name, text):
         if sep:
             settings.setdefault(key.strip(), []).append(value.strip())
     dynamic = any(v.lower() in ("yes", "true", "1", "on") for v in settings.get("DynamicUser", []))
-    users = settings.get("User", [])
-    if not dynamic and (not users or users[-1] in ("root", "0")):
+    users = [v for v in settings.get("User", []) if v]
+    groups = [v for v in settings.get("Group", []) if v]
+    # A User= naming an existing user wins over DynamicUser= in systemd: root is refused with or without it.
+    if users and users[-1] in ROOT_IDS:
+        problems.append("%s: User=%s runs it as root" % (name, users[-1]))
+    elif not dynamic and not users:
         problems.append("%s: runs as root (set DynamicUser=yes or a User= of its own)" % name)
+    if groups and groups[-1] in ROOT_IDS:
+        problems.append("%s: Group=%s is root's group" % (name, groups[-1]))
     for key in ("AmbientCapabilities", "PermissionsStartOnly"):
         if settings.get(key):
             problems.append("%s: %s= is not allowed" % (name, key))
@@ -1084,6 +1093,15 @@ def read_env(path):
     return values
 
 
+STOPPED = ("inactive", "failed")
+
+
+class StopFailed(Exception):
+    def __init__(self, failed):
+        Exception.__init__(self, "; ".join(failed))
+        self.failed = failed
+
+
 class Switch:
     """A controlled version switch of one instance: stop, switch the files and units, put the units back."""
 
@@ -1103,11 +1121,14 @@ class Switch:
         return out
 
     def stop(self, units, timeout):
-        """Timers first (no new run starts), then wait for a running collection to end, then stop the services."""
+        """Timers first (no new run starts), then wait for a running collection to end, then stop the services. A unit
+        that is still running afterwards (whatever systemctl answered) raises StopFailed: the caller changes nothing
+        more."""
+        failed = []
         for unit in [u for u in units if u.endswith(".timer")]:
-            code, out = self.systemd.run("stop", unit)
-            if code != 0:
-                say("  WARNING: systemctl stop %s: %s" % (unit, out))
+            self._stop_one(unit, failed)
+        if failed:
+            raise StopFailed(failed)
         services = [u for u in units if u.endswith(".service")]
         deadline = time.monotonic() + timeout
         for unit in services:
@@ -1123,9 +1144,31 @@ class Switch:
                         say("  %s still runs after %d s: stopping it" % (unit, timeout))
                         break
                     time.sleep(POLL)
-            code, out = self.systemd.run("stop", unit)
+            self._stop_one(unit, failed)
+        if failed:
+            raise StopFailed(failed)
+
+    def _stop_one(self, unit, failed):
+        code, out = self.systemd.run("stop", unit)
+        active = self.systemd.state(unit)[1]
+        if active not in STOPPED:
+            failed.append("%s is %s after systemctl stop (exit %d%s)" % (unit, active, code, ": " + out if out else ""))
+        elif code != 0:
+            say("  note: systemctl stop %s: exit %d, but it is %s" % (unit, code, active))
+
+    def restore(self, before):
+        """After a refused stop: start again what ran before (a oneshot collection is left to its timer)."""
+        problems = []
+        for unit, was in sorted(before.items(), key=lambda item: not item[0].endswith(".service")):
+            if not was["active"] or self.systemd.state(unit)[1] in ("active", "activating", "reloading"):
+                continue
+            path = os.path.join(self.paths.units, unit)
+            if unit.endswith(".service") and os.path.exists(path) and oneshot(open(path).read()):
+                continue
+            code, out = self.systemd.run("start", unit)
             if code != 0:
-                say("  WARNING: systemctl stop %s: %s" % (unit, out))
+                problems.append("systemctl start %s: %s" % (unit, out or "exit %d" % code))
+        return problems
 
     def install_units(self, package, old_units):
         """Write the package's units (rendered), remove the instance's units the package no longer has."""
@@ -1199,8 +1242,9 @@ class Switch:
             time.sleep(POLL)
         return ["%s is not active" % u for u in down]
 
-    def activate(self, package, before, old_units):
-        """Switch to package (installed in releases/<version>): files, units, then the units' former state."""
+    def activate(self, package, before, old_units, record):
+        """Switch to package (installed in releases/<version>): files, units, then the units' former state. From the
+        moment its units may start, the state may be in its format (record, saved)."""
         current = os.path.join(self.dir, "current")
         was = link_name(current)
         if was != package.version:
@@ -1209,6 +1253,8 @@ class Switch:
                 link(os.path.join("releases", was), os.path.join(self.dir, "previous"))
         units, changed = self.install_units(package, old_units)
         config_ok = not self.host.env_problems(self.instance, package)
+        mark_started(record, package)
+        self.host.save_record(self.instance, record)
         self.start(package, before, config_ok)
         return units, changed, config_ok
 
@@ -1261,22 +1307,55 @@ def prepare(host, instance, pin, workdir, offline=None):
     return archive, package
 
 
+def state_formats(record):
+    """The formats the instance's state may be in: the format of the last version that ran (verified), and the formats
+    of versions started since then that did not run as they should (they may have written theirs before failing)."""
+    formats = set(record.get("state_maybe") or [])
+    if record.get("state_version") is not None:
+        formats.add(record["state_version"])
+    return sorted(formats)
+
+
+def unread_formats(record, package, extra=()):
+    """The possible state formats (and extra ones) package cannot read."""
+    reads = package.data["state"]["reads"]
+    return [f for f in sorted(set(state_formats(record)) | set(extra)) if f not in reads]
+
+
+def mark_started(record, package):
+    """Before a version starts: its format is a possible one until it has run."""
+    version = package.data["state"]["version"]
+    if version != record.get("state_version"):
+        record["state_maybe"] = sorted(set(record.get("state_maybe") or []) | {version})
+
+
+def mark_ran(record, package):
+    """A version whose units run as they should has taken the state over into its own format (adapter.yaml `state`)."""
+    record["state_version"] = package.data["state"]["version"]
+    record["state_maybe"] = []
+
+
+def formats_text(formats):
+    return ", ".join(str(f) for f in formats) if formats else "none"
+
+
 def plan_lines(host, instance, pin, package, record):
     lines = []
     active = host.active(instance)
-    state = record.get("state_version")
+    formats = state_formats(record)
     reads = package.data["state"]["reads"]
-    if state is not None and state not in reads:
-        raise Refused("the installed state has format %d, %s %s reads %s: an update would lose it"
-                      % (state, package.data["adapter"], package.version, reads))
+    unread = unread_formats(record, package)
+    if unread:
+        raise Refused("the installed state may be in format %s, %s %s reads %s: an update would lose it"
+                      % (formats_text(unread), package.data["adapter"], package.version, reads))
     lines.append("state:     installed format %s; %s reads %s, writes %d" % (
-        state if state is not None else "none", package.version, reads, package.data["state"]["version"]))
+        formats_text(formats), package.version, reads, package.data["state"]["version"]))
     if active and active != package.version:
         try:
             old = host.package(instance, active)
-            back = package.data["state"]["version"] in old.data["state"]["reads"]
+            lost = unread_formats(record, old, [package.data["state"]["version"]])
             lines.append("rollback:  to %s %s (automatic if the switch fails)" % (
-                active, "possible" if back else "NOT possible: it does not read format %d" % package.data["state"]["version"]))
+                active, "possible" if not lost else "NOT possible: it does not read format %s" % formats_text(lost)))
         except Refused:
             lines.append("rollback:  the installed %s has no readable adapter.yaml" % active)
     env = host.paths.env_file(instance)
@@ -1345,7 +1424,8 @@ def cmd_status(host, instance, args):
         "instance": instance, "adapter": pin["adapter"], "binding": pin.get("binding"),
         "repository": pin["repository"], "pinned": pin["version"], "digest": pin["digest"],
         "installed": active, "previous": host.previous(instance), "releases": host.installed(instance),
-        "state_version": record.get("state_version"), "operation": record.get("operation"), "units": units,
+        "state_version": record.get("state_version"), "state_formats": state_formats(record),
+        "operation": record.get("operation"), "units": units,
         "config": {"path": env, "mode": "%o" % stat.S_IMODE(os.stat(env).st_mode) if os.path.exists(env) else None},
     }
     if "--json" in args:
@@ -1356,7 +1436,7 @@ def cmd_status(host, instance, args):
     say("installed: %s%s" % (active or "-", "" if active in (None, pin["version"]) else "  (differs from the pin)"))
     say("previous:  %s" % (out["previous"] or "-"))
     say("releases:  %s" % (" ".join(out["releases"]) or "-"))
-    say("state:     format %s" % (record.get("state_version") if record.get("state_version") is not None else "-"))
+    say("state:     format %s" % (formats_text(state_formats(record)) if state_formats(record) else "-"))
     say("config:    %s (%s)" % (env, "mode " + out["config"]["mode"] if out["config"]["mode"] else "missing"))
     for unit, s in units.items():
         say("unit:      %-40s %s, %s" % (unit, s["enabled"], s["active"]))
@@ -1519,7 +1599,10 @@ def apply(host, instance, first, offline=None):
             say("%s %s is installed already%s" % (pin["adapter"], active, "; units rewritten: " + ", ".join(changed)
                                                   if changed else ""))
             return report_config(host, instance, fresh, config)
-        before = switch.snapshot(old_units)
+        now = switch.snapshot(old_units)
+        interrupted = record.get("operation")
+        # After a failed switch the units are stopped: the next switch puts them back as they were before it.
+        before = interrupted["units"] if interrupted and interrupted.get("failed") and interrupted.get("units") else now
         timeout = package.data["state"].get("stop_timeout", 300)
         record.update({"adapter": pin["adapter"], "operation": {"kind": "install" if first else "update",
                                                                 "from": active, "to": package.version,
@@ -1528,11 +1611,12 @@ def apply(host, instance, first, offline=None):
         host.save_record(instance, record)
         say("switching %s: %s -> %s" % (instance, active or "none", package.version))
         if old_units:
-            switch.stop(old_units, timeout)
+            stop_or_restore(host, switch, instance, record, old_units, now, timeout, "nothing was switched",
+                            was=interrupted)
         fresh = ensure_env(host, instance, package)
         failure = None
         try:
-            units, changed, config_ok = switch.activate(package, before, old_units)
+            units, changed, config_ok = switch.activate(package, before, old_units, record)
             record["units"] = sorted(set(units) | set(old_units))
             host.save_record(instance, record)
             failure = switch.verify(package, before, config_ok)
@@ -1541,7 +1625,7 @@ def apply(host, instance, first, offline=None):
             failure = [str(exc)]
         if failure:
             return fail_switch(host, switch, instance, record, active, package, before, old_units, failure, timeout)
-        record["state_version"] = package.data["state"]["version"]
+        mark_ran(record, package)
         record["operation"] = None
         host.save_record(instance, record)
         say("%s %s is the active version (it was: %s)" % (pin["adapter"], package.version, active or "none"))
@@ -1565,25 +1649,48 @@ def report_config(host, instance, fresh, problems):
     return 0
 
 
+def stop_or_restore(host, switch, instance, record, units, now, timeout, unchanged, was=False):
+    """The controlled stop before a change; a unit that does not stop refuses the change, what was stopped is started
+    again (now: the units' state before the stop), and the record's operation is put back to `was` (nothing changed)."""
+    try:
+        switch.stop(units, timeout)
+    except StopFailed as exc:
+        problems = switch.restore(now)
+        if was is not False:
+            record["operation"] = was
+            host.save_record(instance, record)
+        raise Refused("could not stop %s: %s; %s%s" % (instance, exc, unchanged, (
+            ", but starting again failed: " + "; ".join(problems)) if problems else ", the units run as before"))
+
+
 def fail_switch(host, switch, instance, record, old_version, package, before, old_units, failure, timeout):
     say("the switch to %s failed: %s" % (package.version, "; ".join(failure)))
     new_units = [unit_name(instance, n) for n, _, _ in package.units()]
-    switch.stop(sorted(set(new_units) | set(old_units)), timeout)
+    record["units"] = sorted(set(new_units) | set(old_units))
+    try:
+        switch.stop(record["units"], timeout)
+    except StopFailed as exc:
+        record["operation"]["failed"] = failure + exc.failed
+        host.save_record(instance, record)
+        raise Refused("%s could not be stopped: %s; no rollback, nothing else changed. Stop it by hand, then decide "
+                      "(sos-adapter %s status)" % (package.version, exc, instance))
     back = None
+    lost = []
     if old_version:
         old = host.package(instance, old_version)
-        if package.data["state"]["version"] in old.data["state"]["reads"]:
+        lost = unread_formats(record, old)
+        if not lost:
             back = old
     if back is None:
         record["operation"]["failed"] = failure
-        record["units"] = sorted(set(new_units) | set(old_units))
         host.save_record(instance, record)
         if old_version:
-            raise Refused("%s does not read the state format %d of %s: no automatic rollback; the units are stopped. "
-                          "Decide locally: fix and run update apply again, or restore the state and roll back"
-                          % (old_version, package.data["state"]["version"], package.version))
+            raise Refused("%s does not read the state format %s %s may have written: no automatic rollback; the units "
+                          "are stopped. Decide locally: fix and run update apply again, or restore the state and roll "
+                          "back (sos-adapter %s rollback %s --state-format N)"
+                          % (old_version, formats_text(lost), package.version, instance, old_version))
         raise Refused("the first install failed; the units are stopped (sos-adapter %s status)" % instance)
-    units, _, config_ok = switch.activate(back, before, new_units)
+    units, _, config_ok = switch.activate(back, before, new_units, record)
     # The failed version is not a rollback target: `previous` points where it pointed before the update.
     previous = os.path.join(switch.dir, "previous")
     was_previous = record["operation"].get("previous")
@@ -1593,6 +1700,8 @@ def fail_switch(host, switch, instance, record, old_version, package, before, ol
         os.remove(previous)
     problems = switch.verify(back, before, config_ok)
     record["units"] = units
+    if not problems:
+        mark_ran(record, back)
     record["operation"] = None if not problems else dict(record["operation"], failed=failure, rollback=problems)
     host.save_record(instance, record)
     if problems:
@@ -1606,7 +1715,16 @@ def cmd_rollback(host, instance, args):
     with Lock(host.paths):
         record = host.record(instance)
         active = host.active(instance)
-        target = args[0] if args and not args[0].startswith("-") else host.previous(instance)
+        declared = None
+        rest = list(args)
+        if "--state-format" in rest:
+            at = rest.index("--state-format")
+            try:
+                declared = int(rest[at + 1])
+            except (IndexError, ValueError):
+                raise Refused("--state-format needs the state's format number")
+            del rest[at:at + 2]
+        target = rest[0] if rest and not rest[0].startswith("-") else host.previous(instance)
         if not active:
             raise Refused("%s is not installed" % instance)
         if not target:
@@ -1614,29 +1732,43 @@ def cmd_rollback(host, instance, args):
         if target not in host.installed(instance):
             raise Refused("%s %s is not installed (sos-adapter %s status)" % (instance, target, instance))
         package = host.package(instance, target)
-        state = record.get("state_version")
-        if state is not None and state not in package.data["state"]["reads"]:
-            raise Refused("%s reads the state formats %s, the installed state is format %d: a rollback would lose it; "
-                          "restore the state first" % (target, package.data["state"]["reads"], state))
+        if declared is not None:
+            # The operator restored the state (or checked it) by hand and says which format it is in now.
+            if declared not in package.data["state"]["reads"]:
+                raise Refused("%s reads the state formats %s, not %d" % (target, package.data["state"]["reads"], declared))
+            say("the state is in format %d (--state-format; it was recorded as %s)"
+                % (declared, formats_text(state_formats(record))))
+        lost = unread_formats({"state_version": declared} if declared is not None else record, package)
+        if lost:
+            raise Refused("%s reads the state formats %s, the installed state may be in format %s: a rollback would "
+                          "lose it; restore the state first, then: sos-adapter %s rollback %s --state-format N" % (
+                target, package.data["state"]["reads"], formats_text(lost), instance, target))
         if target == active:
             say("%s %s is the active version" % (instance, active))
             return 0
         pin = dict(host.pin(instance))
         switch = Switch(host, instance, pin)
         old_units = record.get("units", [])
-        before = switch.snapshot(old_units)
+        now = switch.snapshot(old_units)
+        interrupted = record.get("operation")
+        # After a failed switch the units are stopped: the rollback puts them back as they were before it.
+        before = interrupted["units"] if interrupted and interrupted.get("failed") and interrupted.get("units") else now
         record["operation"] = {"kind": "rollback", "from": active, "to": target, "units": before,
                                "started": int(time.time())}
         host.save_record(instance, record)
-        switch.stop(old_units, package.data["state"].get("stop_timeout", 300))
-        units, _, config_ok = switch.activate(package, before, old_units)
+        stop_or_restore(host, switch, instance, record, old_units, now,
+                        package.data["state"].get("stop_timeout", 300), "nothing was rolled back", was=interrupted)
+        if declared is not None:
+            record["state_version"] = declared
+            record["state_maybe"] = []
+        units, _, config_ok = switch.activate(package, before, old_units, record)
         problems = switch.verify(package, before, config_ok)
         record["units"] = units
         if problems:
             record["operation"]["failed"] = problems
             host.save_record(instance, record)
             raise Refused("rolled back to %s, but: %s" % (target, "; ".join(problems)))
-        record["state_version"] = package.data["state"]["version"]
+        mark_ran(record, package)
         record["operation"] = None
         host.save_record(instance, record)
         say("%s %s is the active version (it was: %s)" % (instance, target, active))
@@ -1650,7 +1782,7 @@ def cmd_uninstall(host, instance, args):
         record = host.record(instance)
         units = record.get("units", [])
         switch = Switch(host, instance, host.deployment["instances"].get(instance, {}))
-        switch.stop(units, 300)
+        stop_or_restore(host, switch, instance, record, units, switch.snapshot(units), 300, "nothing was removed")
         for unit in units:
             host.systemd.run("disable", unit)
             path = os.path.join(host.paths.units, unit)

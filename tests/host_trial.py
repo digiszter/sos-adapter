@@ -8,8 +8,10 @@ Only for a throwaway machine (the CI runner, a test VM or container): it install
 repository, signed with a key made for the trial and served by a fake GitHub on 127.0.0.1; nothing leaves the machine.
 
 It bootstraps the CLI, installs the test adapter, fills in its settings, updates it while a collection runs, has a
-broken release roll back by itself, rolls back by hand, updates the CLI itself and rolls it back, then uninstalls the
-adapter: the settings and the state stay. The adapter's processes run under a dynamic user, never as root.
+broken release roll back by itself, refuses a switch while a unit does not stop, keeps a broken release that wrote a
+new state format from being rolled back over it, rolls back by hand, updates the CLI itself and rolls it back, then
+uninstalls the adapter: the settings and the state stay. The adapter's processes run under a dynamic user, never as
+root.
 """
 
 import json
@@ -105,7 +107,8 @@ def main():
 
 
 def trial(work, github):
-    step("releases: the CLI 0.1.0 and 0.1.1, the test adapter 0.1.0, 0.2.0 and a broken 0.3.0, signed by trial keys")
+    step("releases: the CLI 0.1.0 and 0.1.1, the test adapter 0.1.0, 0.2.0, a broken 0.3.0 and a broken 0.4.0 that "
+         "writes the state format 2, signed by trial keys")
     os.makedirs(os.path.join(work, "keys", "adapter"))
     cli_key = fakes.Key(os.path.join(work, "keys"), "release@sos-adapter")
     adapter_key = fakes.Key(os.path.join(work, "keys", "adapter"), "release@sos-test-echo")
@@ -117,10 +120,12 @@ def trial(work, github):
         github.publish("digiszter/sos-adapter", version, out)
     broken = fakes.read(os.path.join(fakes.REPO, "examples", "test-adapter", "bin", "sos-echo")) \
         .replace("BROKEN = False", "BROKEN = True")
-    for version, files in (("0.1.0", None), ("0.2.0", None), ("0.3.0", {"bin/sos-echo": broken})):
+    state2 = lambda text: text.replace("  version: 1\n  reads: [1]", "  version: 2\n  reads: [1, 2]")  # noqa: E731
+    for version, files, edit in (("0.1.0", None, None), ("0.2.0", None, None), ("0.3.0", {"bin/sos-echo": broken}, None),
+                                 ("0.4.0", {"bin/sos-echo": broken}, state2)):
         out = os.path.join(work, "echo-" + version)
         releases["echo", version] = {"repository": "digiszter/sos-test-echo", "version": version,
-                                     "digest": fakes.adapter_release(out, version, adapter_key, files=files)}
+                                     "digest": fakes.adapter_release(out, version, adapter_key, files=files, edit=edit)}
         github.publish("digiszter/sos-test-echo", version, out)
 
     step("bootstrap: the host's trust anchors (placed by the operator), the manifest, sos-adapter self install")
@@ -187,9 +192,39 @@ def trial(work, github):
     check(active(UNIT % "serve.service") == "active" and active(UNIT % "run.timer") == "active", "the units run again")
     check(fakes.read(ENV) == env and runs() == spool, "the settings and the spool are unchanged")
 
+    step("a unit that does not stop (RefuseManualStop=, an operator's drop-in): the switch is refused, nothing changes")
+    dropin = "/etc/systemd/system/%s.d" % (UNIT % "serve.service")
+    os.makedirs(dropin)
+    with open(os.path.join(dropin, "trial.conf"), "w") as handle:
+        handle.write("[Unit]\nRefuseManualStop=yes\n")
+    run("systemctl", "daemon-reload")
+    write_manifest(releases["cli", "0.1.0"], releases["echo", "0.1.0"])
+    before = snapshot()
+    out = run(SBIN, INSTANCE, "rollback", expect=1)
+    check("nothing was rolled back, the units run as before" in out, "the rollback was refused")
+    out = run(SBIN, INSTANCE, "uninstall", expect=1)
+    check("nothing was removed" in out, "the uninstall was refused")
+    check(current() == "0.2.0", "0.2.0 is still active")
+    check(active(UNIT % "serve.service") == "active" and active(UNIT % "run.timer") == "active", "the units run")
+    check(snapshot() == before, "nothing changed")
+    shutil.rmtree(dropin)
+    run("systemctl", "daemon-reload")
+
+    step("a broken 0.4.0 that writes the state format 2: no rollback to a version that reads format 1 only")
+    write_manifest(releases["cli", "0.1.0"], releases["echo", "0.4.0"])
+    out = run(SBIN, INSTANCE, "update", "apply", expect=1)
+    check("no automatic rollback; the units are stopped" in out, "no automatic rollback")
+    check(current() == "0.4.0" and active(UNIT % "serve.service") != "active", "0.4.0 is stopped")
+    out = run(SBIN, INSTANCE, "rollback", "0.2.0", expect=1)
+    check("may be in format 2" in out, "no rollback by hand without the state's format")
+    check(current() == "0.4.0" and active(UNIT % "serve.service") != "active", "nothing was started")
+    run(SBIN, INSTANCE, "rollback", "0.2.0", "--state-format", "1")
+    check(current() == "0.2.0" and active(UNIT % "serve.service") == "active" and active(UNIT % "run.timer") == "active",
+          "with the operator's word on the state, 0.2.0 runs as before the update")
+
     step("rollback by hand to 0.1.0, then update again")
     write_manifest(releases["cli", "0.1.0"], releases["echo", "0.2.0"])
-    run(SBIN, INSTANCE, "rollback")
+    run(SBIN, INSTANCE, "rollback", "0.1.0")
     check(current() == "0.1.0" and active(UNIT % "serve.service") == "active", "0.1.0 runs")
     run(SBIN, INSTANCE, "update", "apply")
     check(current() == "0.2.0" and active(UNIT % "serve.service") == "active", "0.2.0 runs")
