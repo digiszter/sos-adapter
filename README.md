@@ -148,13 +148,16 @@ not know the timer: run `sudo sos-adapter auto run` once afterwards, it installs
 1. pulls the deployment clone, fast-forward only. The merged manifest is checked first; a clone with local changes, a
    history that is not a fast-forward or a manifest the CLI refuses: nothing is pulled, nothing changes;
 2. in manual mode stops here (it lists what is pending);
-3. in automatic mode, inside a window: `self update apply` if the CLI's pin differs (the rest of the run is then the
-   new CLI's), then `update apply` for every installed instance whose pin differs, one after the other, with every
-   guarantee above (signature and digest, the running collection, the automatic rollback). An instance that is not
+3. in automatic mode, inside a window: downloads and checks every pending update first (the signature, the digest, the
+   package, an instance's readable state); when one fails its check, none is applied and the run fails. Then
+   `self update apply` if the CLI's pin differs (the rest of the run is then the new CLI's), then `update apply` for
+   every installed instance whose pin differs, one after the other, with every guarantee above (signature and digest,
+   the running collection, the automatic rollback). An instance that is not
    installed yet is left to its operator (`install` needs its settings). The window is checked before each step: a
    window should end before the host's own schedules with at least the longest `stop_timeout` to spare.
 
-A failure changes nothing that the update itself would not have put back, and the run exits 1: the unit is failed
+A failure changes nothing that the update itself would not have put back (a failed check: nothing at all; a failed
+switch: that update rolls back, the ones before it in the run stay), and the run exits 1: the unit is failed
 (`systemctl --failed`), the journal (`journalctl -u sos-adapter-update.service`) and `sos-adapter auto status` say why. A
 download or signature failure is tried again by the next run; a pin whose switch failed (rolled back, or units left
 stopped) is not, until a new pin or an `update apply` by hand. Another operation holding the host lock is no failure:

@@ -213,6 +213,23 @@ class Automatic(AutoCase):
             self.assertIn("not signed by", done.stdout)
         self.assertEqual(self.status()["last_run"]["items"][0]["result"], "failed")
 
+    def test_one_release_failing_its_check_holds_back_every_update_of_the_run(self):
+        self.running()
+        self.pins["cli"] = self.cli("0.2.1")
+        self.pin(self.adapter("0.1.1", tag="other", key=self.other_key))
+        for _ in range(2):
+            done = self.auto(1)
+            self.assertIn("not signed by", done.stdout)
+            self.assertIn("nothing was applied: echo failed its check", done.stdout)
+            self.assertEqual(self.sos("--version", expect=0).stdout.strip(), "sos-adapter 0.2.0")
+            self.assertEqual(self.current(), "0.1.0")
+            self.assertEqual([(i["what"], i["result"]) for i in self.status()["last_run"]["items"]],
+                             [("self", "not applied: echo failed its check"), ("echo", "failed")])
+        self.pin(self.adapter("0.1.2"))
+        self.auto(0)
+        self.assertEqual(self.sos("--version", expect=0).stdout.strip(), "sos-adapter 0.2.1")
+        self.assertEqual(self.current(), "0.1.2")
+
     def test_a_broken_release_rolls_back_and_is_not_tried_again_until_a_new_pin(self):
         self.running()
         self.pin(self.adapter("0.1.1", tag="broken", files=BROKEN))

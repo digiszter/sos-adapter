@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 ADAPTER_SCHEMA = "sos-adapter/adapter/v1"
 DEPLOYMENT_SCHEMA = "sos-adapter/deployment/v1"
 SCHEMA_FILES = {ADAPTER_SCHEMA: "adapter-v1.schema.json", DEPLOYMENT_SCHEMA: "deployment-v1.schema.json"}
@@ -2345,14 +2345,31 @@ def pending(host):
     return out
 
 
+def check_pending(host, instance, pin):
+    """Download and check one pending update as its apply would, changing nothing: the signature, the digest, the
+    package and, for an instance, its readable state."""
+    work = work_dir(host)
+    try:
+        if instance == "self":
+            cli_reads_manifest(host, pin["version"])
+            download(host.github(), host.paths, pin, work)
+        else:
+            _, package = prepare(host, instance, pin, work)
+            plan_lines(host, instance, pin, package, host.record(instance))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def same_pin(failed, pin):
     return bool(failed) and failed.get("version") == pin["version"] and failed.get("digest") == pin["digest"]
 
 
 def auto_run(host):
     """The timer's run: pull, then in automatic mode and inside the window update the CLI and every installed instance
-    whose pin differs, each by the same checked, controlled update as `update apply`. A pin whose switch failed (the
-    units were touched, then rolled back or left stopped) is not tried again until a new pin or an update by hand."""
+    whose pin differs, each by the same checked, controlled update as `update apply`. Every update is downloaded and
+    checked first: when one fails its check (download, signature, digest, package), none is applied, and the next run
+    tries again. A pin whose switch failed (the units were touched, then rolled back or left stopped) is not tried again
+    until a new pin or an update by hand."""
     need_root(host.paths)
     data = auto_state(host)
     run = {"started": now_text(), "result": "nothing to do", "items": []}
@@ -2386,18 +2403,39 @@ def auto_run(host):
             run["result"] = "outside the window"
             say("%d update(s) pending; outside the update window %s" % (len(todo), ", ".join(windows)))
             return finish(host, data, run, failures)
+        tries = []
         for instance, active, pin in todo:
             item = {"what": instance, "from": active, "to": pin["version"]}
             run["items"].append(item)
-            if not in_window(windows, clock()):
-                item.update(result="left for the next window")
-                continue
             failed = data["failed"].get(instance)
             if same_pin(failed, pin):
                 item.update(result="failed before, not tried again", error=failed["error"])
                 failures.append("%s %s failed at %s: %s (try again by hand: sos-adapter %s)" % (
                     instance, pin["version"], failed["at"], failed["error"],
                     "self update apply" if instance == "self" else instance + " update apply"))
+            else:
+                tries.append((instance, pin, item))
+        # Nothing is switched until every update has passed its check.
+        refused = []
+        with Lock(host.paths):
+            for instance, pin, item in tries:
+                try:
+                    check_pending(host, instance, pin)
+                except Busy:
+                    raise
+                except Refused as exc:
+                    item.update(result="failed", error=str(exc))
+                    failures.append("%s %s: %s" % (instance, pin["version"], exc))
+                    refused.append(instance)
+        if refused:
+            for instance, pin, item in tries:
+                if instance not in refused:
+                    item["result"] = "not applied: %s failed its check" % ", ".join(refused)
+            say("nothing was applied: %s failed its check; the next run tries again" % ", ".join(refused))
+            return finish(host, data, run, failures)
+        for instance, pin, item in tries:
+            if not in_window(windows, clock()):
+                item.update(result="left for the next window")
                 continue
             attempt = {}
             try:
@@ -2416,7 +2454,8 @@ def auto_run(host):
                     data["failed"][instance] = {"version": pin["version"], "digest": pin["digest"], "at": now_text(),
                                                 "error": str(exc)}
             if instance == "self" and item["result"] == "updated":
-                # The rest of the run is the new CLI's: it pulls again (nothing new) and updates the instances.
+                # The rest of the run is the new CLI's: it pulls again (nothing new), checks and updates the instances.
+                run["items"] = [i for i in run["items"] if "result" in i]
                 finish(host, data, run, failures)
                 os.execv(sys.executable, [sys.executable, host.paths.sbin, "auto", "run"])
         return finish(host, data, run, failures)

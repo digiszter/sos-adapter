@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+`auto run` downloads and checks every pending update (the signature, the digest, the package, an instance's readable
+state) before it switches anything: when one of them fails its check, none is applied, not even the CLI's, and the next
+run tries again. Before, the updates before the failing one in the run's order (the CLI first) were applied.
+
 ## 0.2.0
 
 Automatic updates (README.md, "Automatic updates"): a merged pin can be applied by the host itself, pull-based, with
