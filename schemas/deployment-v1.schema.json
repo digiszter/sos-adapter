@@ -11,6 +11,21 @@
     "host": {"$ref": "#/$defs/id"},
     "description": {"type": "string", "maxLength": 200},
     "cli": {"$ref": "#/$defs/pin"},
+    "updates": {
+      "description": "How the host applies a merged change of this file (sos-adapter 0.2.0 or later). manual (the default): only its operator runs update apply. automatic: the CLI's timer pulls the deployment clone (fast-forward only) and updates the CLI and every installed instance whose pin differs, within one of the windows (the host's local time, HH:MM-HH:MM; an end before the start passes midnight).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {"enum": ["manual", "automatic"]},
+        "window": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]$"}
+        }
+      }
+    },
     "instances": {
       "description": "The adapter instances of the host, by their local instance id (units sos-<id>_*, settings /etc/sos-adapter/instances/<id>/).",
       "type": "object",

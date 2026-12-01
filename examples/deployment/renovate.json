@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "The institution's adapter hosts (hosts/*.yaml): every released sos-adapter and adapter version moves with the sha256 of its package, read from GitHub's release API (private repositories too). No automerge, no deploy: a host applies a merged pin only when its operator runs sos-adapter there.",
+  "description": "The institution's adapter hosts (hosts/*.yaml): every released sos-adapter and adapter version moves with the sha256 of its package, read from GitHub's release API (private repositories too). No automerge: the merge is the approval; a host applies a merged pin when its operator runs sos-adapter there or, with `updates: mode: automatic` in its manifest, by itself in its update window.",
   "extends": [
     ":disableDependencyDashboard"
   ],
@@ -52,6 +52,6 @@
     }
   ],
   "prBodyNotes": [
-    "Nothing is deployed by this merge. On the host: `git -C <clone> pull`, then `sos-adapter <instance> update plan` (or `sos-adapter self update plan`), read the release notes, then `update apply`."
+    "This merge is the approval. A host with `updates: mode: automatic` applies it by itself in its update window (`sos-adapter auto status`). On a manual host: `git -C <clone> pull`, then `sos-adapter <instance> update plan` (or `sos-adapter self update plan`), read the release notes, then `update apply`."
   ]
 }

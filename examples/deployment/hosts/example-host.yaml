@@ -1,13 +1,16 @@
 # An adapter host with one instance. Its local clone of this repository is /srv/sos-deployment;
-# /etc/sos-adapter/sos-adapter.conf names this file. Renovate moves `version` and `digest` together; the host applies a
-# change only when its operator runs `sos-adapter … update apply` after `git pull`.
+# /etc/sos-adapter/sos-adapter.conf names this file. Renovate moves `version` and `digest` together; with `updates`
+# automatic the host applies a merged change by itself in its window (sos-adapter auto run, the CLI's timer).
 schema: sos-adapter/deployment/v1
 host: example-host
 description: "An example adapter host"
 cli:
   repository: digiszter/sos-adapter
-  version: 0.1.0
+  version: 0.2.0
   digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+updates:
+  mode: automatic
+  window: ["02:00-05:00"]
 instances:
   counters:
     adapter: example.counters

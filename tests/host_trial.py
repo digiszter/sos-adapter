@@ -9,7 +9,8 @@ repository, signed with a key made for the trial and served by a fake GitHub on 
 
 It bootstraps the CLI, installs the test adapter, fills in its settings, updates it while a collection runs, has a
 broken release roll back by itself, refuses a switch while a unit does not stop, keeps a broken release that wrote a
-new state format from being rolled back over it, rolls back by hand, updates the CLI itself and rolls it back, then
+new state format from being rolled back over it, rolls back by hand, updates the CLI itself and rolls it back, has the
+CLI's own timer service apply a merged pin from a git clone (and a broken one roll back, not to be tried again), then
 uninstalls the adapter: the settings and the state stay. The adapter's processes run under a dynamic user, never as
 root.
 """
@@ -80,15 +81,36 @@ def runs():
         return handle.read().splitlines()
 
 
-def write_manifest(cli, adapter):
+def write_manifest(cli, adapter, updates=False, path=DEPLOYMENT):
     lines = ["schema: sos-adapter/deployment/v1", "host: " + HOST, "cli:",
-             "  repository: %s" % cli["repository"], "  version: %s" % cli["version"], "  digest: %s" % cli["digest"],
-             "instances:", "  %s:" % INSTANCE, "    adapter: sos-test.echo", "    binding: test.echo/trial",
+             "  repository: %s" % cli["repository"], "  version: %s" % cli["version"], "  digest: %s" % cli["digest"]]
+    if updates:
+        lines += ["updates:", "  mode: automatic", '  window: ["00:00-12:00", "12:00-00:00"]']
+    lines += ["instances:", "  %s:" % INSTANCE, "    adapter: sos-test.echo", "    binding: test.echo/trial",
              "    repository: %s" % adapter["repository"], "    version: %s" % adapter["version"],
              "    digest: %s" % adapter["digest"]]
-    os.makedirs(os.path.dirname(DEPLOYMENT), exist_ok=True)
-    with open(DEPLOYMENT, "w") as handle:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as handle:
         handle.write("\n".join(lines) + "\n")
+
+
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="trial", GIT_AUTHOR_EMAIL="trial@example.org", GIT_COMMITTER_NAME="trial",
+               GIT_COMMITTER_EMAIL="trial@example.org")
+
+
+def git(*argv):
+    subprocess.run(["git"] + list(argv), env=GIT_ENV, check=True, stdout=subprocess.DEVNULL)
+
+
+def merge(work, cli, adapter):
+    """A merged pull request of the deployment repository: the manifest committed and pushed to the origin."""
+    write_manifest(cli, adapter, updates=True, path=os.path.join(work, "hosts", HOST + ".yaml"))
+    git("-C", work, "commit", "--quiet", "-am", "a merged pin")
+    git("-C", work, "push", "--quiet", "origin", "HEAD:main")
+
+
+def auto_status():
+    return json.loads(run(SBIN, "auto", "status", "--json"))
 
 
 def main():
@@ -107,13 +129,13 @@ def main():
 
 
 def trial(work, github):
-    step("releases: the CLI 0.1.0 and 0.1.1, the test adapter 0.1.0, 0.2.0, a broken 0.3.0 and a broken 0.4.0 that "
-         "writes the state format 2, signed by trial keys")
+    step("releases: the CLI 0.1.0, 0.1.1 and 0.2.0, the test adapter 0.1.0, 0.2.0, 0.2.1, a broken 0.3.0 and a broken "
+         "0.4.0 that writes the state format 2, signed by trial keys")
     os.makedirs(os.path.join(work, "keys", "adapter"))
     cli_key = fakes.Key(os.path.join(work, "keys"), "release@sos-adapter")
     adapter_key = fakes.Key(os.path.join(work, "keys", "adapter"), "release@sos-test-echo")
     releases = {}
-    for version in ("0.1.0", "0.1.1"):
+    for version in ("0.1.0", "0.1.1", "0.2.0"):
         out = os.path.join(work, "cli-" + version)
         releases["cli", version] = {"repository": "digiszter/sos-adapter", "version": version,
                                     "digest": fakes.cli_release(out, version, cli_key)}
@@ -122,7 +144,7 @@ def trial(work, github):
         .replace("BROKEN = False", "BROKEN = True")
     state2 = lambda text: text.replace("  version: 1\n  reads: [1]", "  version: 2\n  reads: [1, 2]")  # noqa: E731
     for version, files, edit in (("0.1.0", None, None), ("0.2.0", None, None), ("0.3.0", {"bin/sos-echo": broken}, None),
-                                 ("0.4.0", {"bin/sos-echo": broken}, state2)):
+                                 ("0.4.0", {"bin/sos-echo": broken}, state2), ("0.2.1", None, None)):
         out = os.path.join(work, "echo-" + version)
         releases["echo", version] = {"repository": "digiszter/sos-test-echo", "version": version,
                                      "digest": fakes.adapter_release(out, version, adapter_key, files=files, edit=edit)}
@@ -241,9 +263,53 @@ def trial(work, github):
     check(run(SBIN, "--version").strip() == "sos-adapter 0.1.0", "the CLI is 0.1.0 again")
     run(SBIN, "self", "update", "apply")
 
+    step("automatic updates: the deployment manifest from a git clone; the CLI 0.2.0, applied by hand, brings its timer")
+    origin, clone = os.path.join(work, "origin.git"), os.path.join(work, "deployment")
+    git("init", "--quiet", "--bare", origin)
+    git("-C", origin, "symbolic-ref", "HEAD", "refs/heads/main")
+    git("clone", "--quiet", origin, clone)
+    write_manifest(releases["cli", "0.2.0"], releases["echo", "0.2.0"], path=os.path.join(clone, "hosts", HOST + ".yaml"))
+    git("-C", clone, "add", "-A")
+    git("-C", clone, "commit", "--quiet", "-m", "the host")
+    git("-C", clone, "push", "--quiet", "origin", "HEAD:main")
+    shutil.rmtree(os.path.dirname(os.path.dirname(DEPLOYMENT)))
+    git("clone", "--quiet", origin, os.path.dirname(os.path.dirname(DEPLOYMENT)))
+    run(SBIN, "self", "update", "apply")
+    check(run(SBIN, "--version").strip() == "sos-adapter 0.2.0", "the CLI is 0.2.0")
+    check(enabled("sos-adapter-update.timer") == "enabled" and active("sos-adapter-update.timer") == "active",
+          "its timer is enabled and runs")
+    # The trial starts the timer's service itself: no run of the timer may come in between.
+    run("systemctl", "disable", "--now", "sos-adapter-update.timer")
+
+    step("a merged pin: the timer's service pulls and applies it")
+    merge(clone, releases["cli", "0.2.0"], releases["echo", "0.2.1"])
+    run("systemctl", "start", "sos-adapter-update.service")
+    check(current() == "0.2.1", "0.2.1 is active")
+    check(active(UNIT % "serve.service") == "active" and active(UNIT % "run.timer") == "active", "the units run")
+    check(auto_status()["last_run"]["result"] == "ok", "auto status: the last run is ok")
+    run("journalctl", "--no-pager", "-n", "20", "-u", "sos-adapter-update.service")
+
+    step("a merged broken pin: rolled back, the service fails, the next run does not try it again")
+    merge(clone, releases["cli", "0.2.0"], releases["echo", "0.3.0"])
+    env, spool = fakes.read(ENV), runs()
+    run("systemctl", "start", "sos-adapter-update.service", expect=None)
+    check(active("sos-adapter-update.service") == "failed", "the service failed")
+    check(current() == "0.2.1", "0.2.1 is active again")
+    check(active(UNIT % "serve.service") == "active" and active(UNIT % "run.timer") == "active", "the units run")
+    check(fakes.read(ENV) == env and runs()[:len(spool)] == spool, "the settings and the spool are unchanged")
+    unrecorded = lambda: {k: v for k, v in snapshot().items() if not k.endswith("/auto.json")}  # noqa: E731
+    before = unrecorded()
+    run("systemctl", "start", "sos-adapter-update.service", expect=None)
+    status = auto_status()
+    check(status["last_run"]["items"][0]["result"] == "failed before, not tried again", "not tried again")
+    check(unrecorded() == before, "nothing changed but the run's record")
+    run(SBIN, "auto", "status")
+    run(SBIN, "list")
+
     step("uninstall: the units and the program go, the settings and the state stay")
     run(SBIN, INSTANCE, "uninstall")
-    check(not [u for u in os.listdir("/etc/systemd/system") if u.startswith("sos-")], "no unit is left")
+    check(not [u for u in os.listdir("/etc/systemd/system") if u.startswith("sos-") and not u.startswith(
+        "sos-adapter-update.")], "no unit of the instance is left")
     check(not os.path.exists("/opt/sos-adapter/adapters/" + INSTANCE), "the program is removed")
     check(fakes.read(ENV).startswith("SOS_TOKEN=trial-token"), "the settings are kept")
     check(runs()[:len(spool)] == spool, "the spool is kept")

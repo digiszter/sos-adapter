@@ -254,10 +254,19 @@ class HostCase(unittest.TestCase):
         if mode is not None:
             os.chmod(path, mode)
 
-    def deployment(self, cli=None, instances=None, host=None, schema="sos-adapter/deployment/v1"):
+    def deployment(self, cli=None, instances=None, host=None, schema="sos-adapter/deployment/v1", updates=None):
+        self.write(os.path.join(self.root, "srv", "deployment", "hosts", self.HOST + ".yaml"),
+                   self.manifest_text(cli, instances, host, schema, updates))
+
+    def manifest_text(self, cli=None, instances=None, host=None, schema="sos-adapter/deployment/v1", updates=None):
+        """The deployment manifest; `updates` is (mode, [windows]) or None."""
         cli = cli or self.pins["cli"]
         lines = ["# the test host", "schema: " + schema, "host: " + (host or self.HOST), "cli:",
                  "  repository: " + cli["repository"], "  version: " + cli["version"], "  digest: " + cli["digest"]]
+        if updates:
+            lines += ["updates:", "  mode: " + updates[0]]
+            if updates[1]:
+                lines.append("  window: [%s]" % ", ".join('"%s"' % w for w in updates[1]))
         instances = self.pins["instances"] if instances is None else instances
         if not instances:
             lines.append("instances: {}")
@@ -272,7 +281,7 @@ class HostCase(unittest.TestCase):
                     lines.append("    %s: %s" % (k, pin[k]))
                 if pin.get("signer"):
                     lines.append("    signer: " + pin["signer"])
-        self.write(os.path.join(self.root, "srv", "deployment", "hosts", self.HOST + ".yaml"), "\n".join(lines) + "\n")
+        return "\n".join(lines) + "\n"
 
     def pin(self, release, **extra):
         self.pins["instances"][self.INSTANCE] = dict({k: release[k] for k in ("repository", "version", "digest")}, **extra)

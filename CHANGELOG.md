@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0
+
+Automatic updates (README.md, "Automatic updates"): a merged pin can be applied by the host itself, pull-based, with
+no daemon and no central access.
+
+- The deployment manifest's new optional `updates` key: `mode: manual` (the default, as before) or `automatic` with
+  one or more time windows (`window: ["HH:MM-HH:MM", ...]`, the host's local time). A CLI before 0.2.0 refuses a
+  manifest with `updates`, so `self update apply` and `self rollback` refuse to switch to one while the key is there.
+- `sos-adapter auto run`, started by the CLI's own oneshot timer (`sos-adapter-update.timer`, every 15 minutes,
+  installed and enabled with the CLI, removed by a rollback below 0.2.0): `git pull --ff-only` of the deployment clone,
+  then, in automatic mode and inside a window, `self update apply` (the rest of the run is the new CLI's) and
+  `update apply` for every installed instance whose pin differs. The merged manifest is checked before the pull: a
+  clone with local changes, a history that is not a fast-forward or a manifest the CLI refuses leave the clone and the
+  host as they were. A pin whose switch failed is not tried again until a new pin or an update by hand. The run exits
+  1 (a failed unit) on any failure; another operation holding the lock is no failure, the next run tries again.
+- `sos-adapter auto status [--json]`: mode, window, timer, pending updates, the last run and the recent ones
+  (`/var/lib/sos-adapter/auto.json`); `list` shows the mode and the last run.
+- `auto` is a command now, not an instance id.
+
 ## 0.1.5
 
 No change in the CLI. A merged change that bumps the version is released by the release workflow on `main`
