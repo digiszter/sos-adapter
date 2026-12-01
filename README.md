@@ -6,9 +6,9 @@ installs, checks, updates and rolls back such adapters, the same way for every a
 from its package manifest (`adapter.yaml`), what a host runs from the institution's deployment manifest
 (`hosts/<host>.yaml`).
 
-One Python 3.8+ file, standard library only; OpenSSH 8.2+ for signatures, systemd for units. No daemon, no Docker, no
-central SSH. Nothing is installed automatically: a release or a merged pin changes nothing until the host's operator
-runs `update apply`.
+One Python 3.8+ file, standard library only; OpenSSH 8.2+ for signatures, systemd for units, git for automatic updates.
+No daemon, no Docker, no central SSH. A release changes nothing; a merged pin is applied by the host's operator
+(`update apply`), or, when the host's manifest says so, by the host itself in its update window ("Automatic updates").
 
 ## Commands
 
@@ -25,6 +25,8 @@ sos-adapter <instance> rollback [VERSION] [--state-format N]
 sos-adapter <instance> uninstall              removes the units and the program; settings and state stay
 sos-adapter self install --host H --deployment FILE [--from DIR] [--api URL]
 sos-adapter self status | update check | update plan | update apply | rollback
+sos-adapter auto run                          pull the deployment clone, apply what changed (the timer runs it)
+sos-adapter auto status [--json]              mode, window, timer, pending updates, the last runs
 sos-adapter manifest validate FILE...
 ```
 
@@ -53,6 +55,8 @@ A host may run several instances of one type, each with its own binding.
 /etc/sos-adapter/instances/<instance>/env         an instance's settings and secrets (root, 600)
 /var/lib/sos-adapter-<instance>/                  an instance's persistent state (spool), systemd state directory
 /var/lib/sos-adapter/instances/<instance>.json    what the CLI records about an instance
+/var/lib/sos-adapter/auto.json                    the automatic update's last runs and failed pins
+/etc/systemd/system/sos-adapter-update.{service,timer}   the CLI's own timer (sos-adapter auto run)
 ```
 
 Settings, tokens and state are never deleted or overwritten by the CLI.
@@ -97,7 +101,7 @@ sos-adapter counters install          # settings complete: units enabled and sta
 sos-adapter counters validate
 ```
 
-An update starts with a merged pull request in the deployment repository:
+An update starts with a merged pull request in the deployment repository; on a host with manual updates:
 
 ```sh
 git -C /srv/sos-deployment pull --ff-only
@@ -124,6 +128,41 @@ What `update apply` (and `install`) guarantees:
 `rollback` switches to `previous` or a named installed version, only if that version reads the current state format.
 The CLI updates itself the same way (`self update …`, `self rollback`), from its own repository and trust anchor; an
 adapter package can never write to the CLI's directory.
+
+## Automatic updates
+
+The merge of the deployment repository's pull request is the approval; the host applies it by itself, still pull-based
+and without a daemon. The host's manifest decides:
+
+```yaml
+updates:
+  mode: automatic                        # manual (the default): only the operator runs update apply
+  window: ["07:00-11:30", "13:00-20:30"] # the host's local time; an end before the start passes midnight
+```
+
+From 0.2.0 the CLI installs its own oneshot timer, `sos-adapter-update.timer` (every 15 minutes), when it is installed
+or updated, and a rollback below 0.2.0 removes it. An update from a CLI before 0.2.0 is made by the old CLI, which does
+not know the timer: run `sudo sos-adapter auto run` once afterwards, it installs and enables the timer. Each run of
+`sos-adapter auto run`:
+
+1. pulls the deployment clone, fast-forward only. The merged manifest is checked first; a clone with local changes, a
+   history that is not a fast-forward or a manifest the CLI refuses: nothing is pulled, nothing changes;
+2. in manual mode stops here (it lists what is pending);
+3. in automatic mode, inside a window: `self update apply` if the CLI's pin differs (the rest of the run is then the
+   new CLI's), then `update apply` for every installed instance whose pin differs, one after the other, with every
+   guarantee above (signature and digest, the running collection, the automatic rollback). An instance that is not
+   installed yet is left to its operator (`install` needs its settings). The window is checked before each step: a
+   window should end before the host's own schedules with at least the longest `stop_timeout` to spare.
+
+A failure changes nothing that the update itself would not have put back, and the run exits 1: the unit is failed
+(`systemctl --failed`), the journal (`journalctl -u sos-adapter-update.service`) and `sos-adapter auto status` say why. A
+download or signature failure is tried again by the next run; a pin whose switch failed (rolled back, or units left
+stopped) is not, until a new pin or an `update apply` by hand. Another operation holding the host lock is no failure:
+the next run tries again. To pause the automatic updates of one host locally: `systemctl disable --now
+sos-adapter-update.timer` (a later CLI update keeps it disabled); for good, `mode: manual` in its manifest.
+
+A CLI before 0.2.0 refuses a manifest with `updates`: `self update apply` and `self rollback` refuse to switch to one
+while the key is there.
 
 ## Package manifest: `adapter.yaml`
 
@@ -152,8 +191,11 @@ schema: sos-adapter/deployment/v1
 host: example-host
 cli:
   repository: <owner>/sos-adapter
-  version: 0.1.0
-  digest: sha256:<sha256 of sos-adapter-0.1.0.tar.gz>
+  version: 0.2.0
+  digest: sha256:<sha256 of sos-adapter-0.2.0.tar.gz>
+updates:                                 # optional, "Automatic updates"
+  mode: automatic
+  window: ["02:00-05:00"]
 instances:
   counters:
     adapter: example.counters
@@ -163,7 +205,8 @@ instances:
     digest: sha256:<sha256 of the package>
 ```
 
-Renovate updates version and digest together (`examples/deployment/renovate.json`); no automerge, no deployment.
+Renovate updates version and digest together (`examples/deployment/renovate.json`); no automerge. The merge deploys
+nothing on a manual host; an automatic host applies it in its next window.
 
 ## Releases
 

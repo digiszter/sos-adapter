@@ -7,13 +7,16 @@ checks its signature (SSH, the host's own trust anchor) and digest, unpacks it w
 package manifest (adapter.yaml) and installs it declaratively: files, systemd units, the settings file once. It never
 runs a script of the package as root. A version switch stops the units in a controlled way, keeps the former version
 for a rollback and puts the units back as they were; a failed switch rolls back by itself when the persistent state
-allows it. Settings, tokens and state are never deleted.
+allows it. Settings, tokens and state are never deleted. A host whose manifest says `updates: mode: automatic` applies
+its merged pins itself: the CLI's own timer pulls the deployment clone (fast-forward only) and runs the same update in
+the manifest's time window.
 
     sos-adapter list
     sos-adapter <instance> install | status | logs | validate | update check | update plan | update apply
                            | rollback | uninstall
     sos-adapter self install --host HOST --deployment FILE [--from DIR] | status | update check | update plan
                      | update apply | rollback
+    sos-adapter auto run | status
     sos-adapter manifest validate FILE...
     sos-adapter --version
 
@@ -38,15 +41,19 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = "0.1.5"
+VERSION = "0.2.0"
 ADAPTER_SCHEMA = "sos-adapter/adapter/v1"
 DEPLOYMENT_SCHEMA = "sos-adapter/deployment/v1"
 SCHEMA_FILES = {ADAPTER_SCHEMA: "adapter-v1.schema.json", DEPLOYMENT_SCHEMA: "deployment-v1.schema.json"}
 RECORD_VERSION = 1
 CLI_REPOSITORY = "digiszter/sos-adapter"
 PLACEHOLDERS = ("@INSTANCE@", "@RELEASE@", "@CONFIG@", "@STATE@", "@BINDING@")
-RESERVED = ("list", "self", "manifest", "help")
+RESERVED = ("list", "self", "manifest", "help", "auto")
 EXIT_PENDING = 3                     # update check: the installed version is not the pinned one
+AUTO_SINCE = "0.2.0"                 # the first CLI version with `auto run` and the `updates` key of the manifest
+AUTO_UNIT = "sos-adapter-update"     # the CLI's own oneshot service and timer (sos-adapter auto run)
+AUTO_HISTORY = 20                    # runs kept in the automatic update's state (those that did or failed something)
+GIT_TIMEOUT = 120
 MAX_MANIFEST = 64 * 1024
 MAX_JSON = 4 * 1024 * 1024
 MAX_SMALL = 64 * 1024
@@ -61,6 +68,10 @@ POLL = 0.5
 
 class Refused(Exception):
     """A refusal: the message says why, nothing was changed unless it says otherwise."""
+
+
+class Busy(Refused):
+    """Another operation holds the host lock: nothing was done, the same command may simply run again later."""
 
 
 def say(*parts):
@@ -420,6 +431,7 @@ class Paths:
         self.var = r("var", "lib", "sos-adapter")
         self.records = os.path.join(self.var, "instances")
         self.lock = os.path.join(self.var, "lock")
+        self.auto_state = os.path.join(self.var, "auto.json")
         self.cache = r("var", "cache", "sos-adapter")
         self.units = r("etc", "systemd", "system")
 
@@ -457,17 +469,24 @@ def read_conf(paths):
     return conf
 
 
-def read_deployment(paths, conf):
+def deployment_path(paths, conf):
     path = conf["deployment"]
     if not os.path.isabs(path):
         raise Refused("%s: deployment= needs an absolute path" % paths.conf)
-    if paths.root:
-        path = os.path.join(paths.root, path.lstrip("/"))
+    return os.path.join(paths.root, path.lstrip("/")) if paths.root else path
+
+
+def read_deployment(paths, conf):
+    path = deployment_path(paths, conf)
     try:
         with open(path) as handle:
             text = handle.read(MAX_MANIFEST + 1)
     except OSError as exc:
         raise Refused("the deployment manifest %s cannot be read: %s" % (path, exc.strerror))
+    return check_deployment(paths, conf, text, path)
+
+
+def check_deployment(paths, conf, text, path):
     data = load_manifest(text, DEPLOYMENT_SCHEMA, path)
     if data["host"] != conf["host"]:
         raise Refused("%s is the manifest of host %s, this host is %s (%s): nothing done"
@@ -478,7 +497,37 @@ def read_deployment(paths, conf):
     reserved = sorted(set(data["instances"]) & set(RESERVED))
     if reserved:
         raise Refused("%s: %s is a command of sos-adapter, not an instance id" % (path, reserved[0]))
+    updates = data.get("updates") or {}
+    if updates.get("mode") == "automatic" and not updates.get("window"):
+        raise Refused("%s: updates.mode automatic needs a window" % path)
+    for window in updates.get("window") or []:
+        start, end = parse_window(window)
+        if start == end:
+            raise Refused("%s: the update window %s is empty" % (path, window))
     return data
+
+
+def parse_window(text):
+    """'HH:MM-HH:MM' (the schema checks the form) -> minutes of the day; an end before the start passes midnight."""
+    start, end = text.split("-")
+    return tuple(int(t[:2]) * 60 + int(t[3:]) for t in (start, end))
+
+
+def in_window(windows, minute):
+    for text in windows:
+        start, end = parse_window(text)
+        if (start <= minute < end) if start < end else (minute >= start or minute < end):
+            return True
+    return False
+
+
+def clock():
+    """The host's local time of day in minutes (SOS_ADAPTER_CLOCK=HH:MM sets it for the tests)."""
+    fixed = os.environ.get("SOS_ADAPTER_CLOCK")
+    if fixed:
+        return int(fixed[:2]) * 60 + int(fixed[3:5])
+    now = time.localtime()
+    return now.tm_hour * 60 + now.tm_min
 
 
 def signer_of(pin):
@@ -504,7 +553,7 @@ class Lock:
             fcntl.flock(self.handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.handle.close()
-            raise Refused("another sos-adapter operation is running (%s): nothing done" % self.paths.lock)
+            raise Busy("another sos-adapter operation is running (%s): nothing done" % self.paths.lock)
         return self
 
     def __exit__(self, *exc):
@@ -1522,11 +1571,16 @@ def cmd_list(host, args):
                              "state": "not in the manifest (sos-adapter %s uninstall)" % instance})
     cli = {"pinned": data["cli"]["version"], "installed": link_name(os.path.join(host.paths.cli, "current")),
            "running": VERSION}
+    mode, windows = updates_of(data)
+    last = auto_state(host).get("last_run") if os.path.exists(host.paths.auto_state) else None
+    updates = {"mode": mode, "window": windows, "last_run": last}
     if "--json" in args:
-        print(json.dumps({"host": data["host"], "cli": cli, "instances": rows}, indent=2))
+        print(json.dumps({"host": data["host"], "cli": cli, "updates": updates, "instances": rows}, indent=2))
         return 0
     say("host %s (%s)" % (data["host"], host.conf["deployment"]))
     say("sos-adapter: pinned %s, installed %s" % (cli["pinned"], cli["installed"] or "-"))
+    say("updates: %s%s; last automatic run %s" % (mode, " in " + ", ".join(windows) if windows else "",
+                                                  auto_summary(last)))
     for row in rows:
         say("%-12s %-36s pinned %-9s installed %-9s %s%s" % (
             row["instance"], row["adapter"], row["pinned"] or "-", row["installed"] or "-", row["state"],
@@ -1689,9 +1743,10 @@ def cmd_plan(host, instance, args, offline=None):
     return 0
 
 
-def apply(host, instance, first, offline=None):
+def apply(host, instance, first, offline=None, attempt=None):
     """install / update apply: download and check before anything changes, then the controlled switch; a failure
-    after the switch rolls back by itself when the old version reads the new state format."""
+    after the switch rolls back by itself when the old version reads the new state format. `attempt` (a dict) learns
+    whether the switch began (the units were touched): an automatic run does not repeat such a failed pin."""
     need_root(host.paths)
     pin = host.pin(instance)
     with Lock(host.paths):
@@ -1734,6 +1789,8 @@ def apply(host, instance, first, offline=None):
                                                                 "previous": host.previous(instance),
                                                                 "units": before, "started": int(time.time())}})
         host.save_record(instance, record)
+        if attempt is not None:
+            attempt["switched"] = True
         say("switching %s: %s -> %s" % (instance, active or "none", package.version))
         if old_units:
             stop_or_restore(host, switch, instance, record, old_units, now, timeout, "nothing was switched",
@@ -1991,7 +2048,87 @@ def cli_activate(host, version):
     target = os.path.join(host.paths.cli, "current", "sos-adapter")
     if not os.path.islink(host.paths.sbin) or os.readlink(host.paths.sbin) != target:
         link(target, host.paths.sbin)
+    cli_units(host, version)
     return was
+
+
+AUTO_SERVICE = """[Unit]
+Description=sos-adapter: apply the deployment manifest's merged pins (sos-adapter auto run)
+Documentation=https://github.com/digiszter/sos-adapter
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sos-adapter auto run
+TimeoutStartSec=3h
+"""
+
+AUTO_TIMER = """[Unit]
+Description=sos-adapter: automatic updates (every 15 minutes; only the manifest's updates window applies anything)
+Documentation=https://github.com/digiszter/sos-adapter
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def cli_units(host, version):
+    """The CLI's own timer and service (sos-adapter auto run), as the active CLI `version` needs them: written when
+    they differ, enabled and started when they are new (a timer the operator disabled stays disabled), and removed for
+    a version before 0.2.0, which has no `auto run`."""
+    files = {os.path.join(host.paths.units, AUTO_UNIT + ".service"): AUTO_SERVICE,
+             os.path.join(host.paths.units, AUTO_UNIT + ".timer"): AUTO_TIMER}
+    timer = AUTO_UNIT + ".timer"
+    if parse_semver(version) < parse_semver(AUTO_SINCE):
+        if any(os.path.exists(path) for path in files):
+            host.systemd.run("disable", "--now", timer)
+            for path in files:
+                if os.path.exists(path):
+                    os.remove(path)
+            host.systemd.must("daemon-reload")
+            say("removed the automatic update timer (%s): sos-adapter %s has none" % (timer, version))
+        return
+    new = not os.path.exists(os.path.join(host.paths.units, timer))
+    changed = False
+    for path, text in files.items():
+        if not os.path.exists(path) or open(path).read() != text:
+            write_atomic(path, text)
+            changed = True
+    if changed:
+        host.systemd.must("daemon-reload")
+    if new:
+        host.systemd.must("enable", "--now", timer)
+        say("enabled the automatic update timer (%s); the manifest's `updates` decides what it applies" % timer)
+
+
+def self_update(host):
+    """self update apply: the pinned CLI release, checked like any other, then the switch of `current`."""
+    need_root(host.paths)
+    pin = host.deployment["cli"]
+    with Lock(host.paths):
+        cli_reads_manifest(host, pin["version"])
+        work = work_dir(host)
+        try:
+            archive = download(host.github(), host.paths, pin, work)
+            dest = cli_stage(host, archive, pin["version"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        cli_check_program(dest, pin["version"])
+        was = cli_activate(host, pin["version"])
+    say("sos-adapter %s is the active version (it was: %s)" % (pin["version"], was or "none"))
+    return was
+
+
+def cli_reads_manifest(host, version):
+    """A CLI before 0.2.0 refuses a manifest with `updates`: switching to one would leave the host unmanageable."""
+    if parse_semver(version) < parse_semver(AUTO_SINCE) and "updates" in host.deployment:
+        raise Refused("sos-adapter %s does not read the manifest's `updates` (it needs %s or later): remove the key "
+                      "from %s first" % (version, AUTO_SINCE, host.conf["deployment"]))
 
 
 def cmd_self(host, args):
@@ -2037,18 +2174,7 @@ def cmd_self(host, args):
             "adapters are not touched" % (host.paths.cli, pin["version"], host.paths.sbin))
         return 0
     if command == "update" and rest[:1] == ["apply"]:
-        need_root(host.paths)
-        pin = host.deployment["cli"]
-        with Lock(host.paths):
-            work = work_dir(host)
-            try:
-                archive = download(host.github(), host.paths, pin, work)
-                dest = cli_stage(host, archive, pin["version"])
-            finally:
-                shutil.rmtree(work, ignore_errors=True)
-            cli_check_program(dest, pin["version"])
-            was = cli_activate(host, pin["version"])
-        say("sos-adapter %s is the active version (it was: %s)" % (pin["version"], was or "none"))
+        self_update(host)
         return 0
     if command == "rollback":
         need_root(host.paths)
@@ -2056,6 +2182,7 @@ def cmd_self(host, args):
             target = rest[0] if rest else link_name(os.path.join(host.paths.cli, "previous"))
             if not target or not os.path.isdir(os.path.join(host.paths.cli, "releases", target)):
                 raise Refused("there is no such installed sos-adapter version: %s" % (target or "(no previous)"))
+            cli_reads_manifest(host, target)
             cli_check_program(os.path.join(host.paths.cli, "releases", target), target)
             was = cli_activate(host, target)
         say("sos-adapter %s is the active version (it was: %s)" % (target, was))
@@ -2114,6 +2241,244 @@ def self_install(host, args):
     return 0
 
 
+# --- Automatic updates: the merged manifest applied by the CLI's own timer --------------------------------------------
+
+def git(top, *args):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C")
+    env.setdefault("HOME", pwd.getpwuid(os.geteuid()).pw_dir)
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    try:
+        done = subprocess.run(["git", "-C", top] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True, timeout=GIT_TIMEOUT, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refused("git %s: %s" % (args[0], exc))
+    return done.returncode, done.stdout.strip()
+
+
+def git_must(top, *args):
+    code, out = git(top, *args)
+    if code != 0:
+        raise Refused("git %s: %s" % (" ".join(args), out.splitlines()[-1] if out else "exit %d" % code))
+    return out
+
+
+def in_clone(host):
+    path = os.path.realpath(deployment_path(host.paths, host.conf))
+    return git(os.path.dirname(path), "rev-parse", "--show-toplevel")[0] == 0
+
+
+def pull(host):
+    """git pull --ff-only of the deployment clone, with the merged manifest checked first: a clone with local changes,
+    a history that is not a fast-forward, or a manifest this CLI refuses leave the clone as it was. Returns
+    (old commit, new commit)."""
+    path = os.path.realpath(deployment_path(host.paths, host.conf))
+    code, top = git(os.path.dirname(path), "rev-parse", "--show-toplevel")
+    if code != 0:
+        raise Refused("%s is not in a git clone: an automatic update needs the deployment repository's clone" % path)
+    rel = os.path.relpath(path, os.path.realpath(top))
+    if git_must(top, "status", "--porcelain", "--untracked-files=no"):
+        raise Refused("the deployment clone %s has local changes: nothing pulled (git -C %s status)" % (top, top))
+    code, upstream = git(top, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if code != 0:
+        raise Refused("the deployment clone %s has no upstream branch: nothing pulled" % top)
+    git_must(top, "fetch", "--quiet", "--no-tags")
+    old = git_must(top, "rev-parse", "HEAD")
+    new = git_must(top, "rev-parse", "@{u}")
+    if old == new:
+        return old, new
+    if git(top, "merge-base", "--is-ancestor", old, new)[0] != 0:
+        raise Refused("%s is not a fast-forward of the clone's %s: nothing pulled; the clone stays at %s (a history "
+                      "rewritten or a local commit: settle it by hand)" % (upstream, old[:12], old[:12]))
+    code, text = git(top, "show", "%s:%s" % (new, rel))
+    if code != 0:
+        raise Refused("%s at %s has no %s: nothing pulled" % (upstream, new[:12], rel))
+    try:
+        check_deployment(host.paths, host.conf, text, "%s (%s)" % (rel, new[:12]))
+    except Refused as exc:
+        raise Refused("the merged manifest is refused, nothing pulled; the clone stays at %s: %s" % (old[:12], exc))
+    git_must(top, "merge", "--ff-only", "--quiet", new)
+    host._deployment = None
+    return old, new
+
+
+def now_text():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def auto_state(host):
+    try:
+        with open(host.paths.auto_state) as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        raise Refused("%s cannot be read: %s" % (host.paths.auto_state, exc))
+    data.setdefault("failed", {})
+    data.setdefault("history", [])
+    return data
+
+
+def save_auto_state(host, data, run):
+    data["last_run"] = run
+    if run["items"] or run.get("errors"):
+        data["history"] = (data["history"] + [run])[-AUTO_HISTORY:]
+    write_atomic(host.paths.auto_state, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def updates_of(data):
+    updates = data.get("updates") or {}
+    return updates.get("mode", "manual"), updates.get("window") or []
+
+
+def pending(host):
+    """What differs from the manifest: the CLI (installed vs pinned) and every installed instance; a not installed
+    instance is installed by hand (its settings need its operator)."""
+    data = host.deployment
+    out = []
+    cli = link_name(os.path.join(host.paths.cli, "current"))
+    if cli != data["cli"]["version"]:
+        out.append(("self", cli, data["cli"]))
+    for instance, pin in sorted(data["instances"].items()):
+        active = host.active(instance)
+        if active and active != pin["version"]:
+            out.append((instance, active, pin))
+    return out
+
+
+def same_pin(failed, pin):
+    return bool(failed) and failed.get("version") == pin["version"] and failed.get("digest") == pin["digest"]
+
+
+def auto_run(host):
+    """The timer's run: pull, then in automatic mode and inside the window update the CLI and every installed instance
+    whose pin differs, each by the same checked, controlled update as `update apply`. A pin whose switch failed (the
+    units were touched, then rolled back or left stopped) is not tried again until a new pin or an update by hand."""
+    need_root(host.paths)
+    data = auto_state(host)
+    run = {"started": now_text(), "result": "nothing to do", "items": []}
+    failures = []
+    try:
+        with Lock(host.paths):
+            if link_name(os.path.join(host.paths.cli, "current")) == VERSION:
+                cli_units(host, VERSION)
+            if updates_of(host.deployment)[0] == "manual" and not in_clone(host):
+                run["result"] = "manual"
+                return finish(host, data, run, failures)
+            old, new = pull(host)
+        run["pull"] = {"from": old, "to": new}
+        if old != new:
+            say("pulled the deployment manifest: %s -> %s" % (old[:12], new[:12]))
+        mode, windows = updates_of(host.deployment)
+        todo = pending(host)
+        for instance in list(data["failed"]):
+            pin = host.deployment["cli"] if instance == "self" else host.deployment["instances"].get(instance)
+            if not pin or not any(item[0] == instance for item in todo) or not same_pin(data["failed"][instance], pin):
+                del data["failed"][instance]
+        if mode != "automatic":
+            run["result"] = "manual"
+            for instance, active, pin in todo:
+                say("%s: %s -> %s pending; updates are manual on this host (sos-adapter %s update apply)"
+                    % (instance, active, pin["version"], "self" if instance == "self" else instance))
+            return finish(host, data, run, failures)
+        if not todo:
+            return finish(host, data, run, failures)
+        if not in_window(windows, clock()):
+            run["result"] = "outside the window"
+            say("%d update(s) pending; outside the update window %s" % (len(todo), ", ".join(windows)))
+            return finish(host, data, run, failures)
+        for instance, active, pin in todo:
+            item = {"what": instance, "from": active, "to": pin["version"]}
+            run["items"].append(item)
+            if not in_window(windows, clock()):
+                item.update(result="left for the next window")
+                continue
+            failed = data["failed"].get(instance)
+            if same_pin(failed, pin):
+                item.update(result="failed before, not tried again", error=failed["error"])
+                failures.append("%s %s failed at %s: %s (try again by hand: sos-adapter %s)" % (
+                    instance, pin["version"], failed["at"], failed["error"],
+                    "self update apply" if instance == "self" else instance + " update apply"))
+                continue
+            attempt = {}
+            try:
+                if instance == "self":
+                    self_update(host)
+                else:
+                    apply(host, instance, False, attempt=attempt)
+                item["result"] = "updated"
+                data["failed"].pop(instance, None)
+            except Busy:
+                raise
+            except Refused as exc:
+                item.update(result="failed", error=str(exc))
+                failures.append("%s %s: %s" % (instance, pin["version"], exc))
+                if attempt.get("switched"):
+                    data["failed"][instance] = {"version": pin["version"], "digest": pin["digest"], "at": now_text(),
+                                                "error": str(exc)}
+            if instance == "self" and item["result"] == "updated":
+                # The rest of the run is the new CLI's: it pulls again (nothing new) and updates the instances.
+                finish(host, data, run, failures)
+                os.execv(sys.executable, [sys.executable, host.paths.sbin, "auto", "run"])
+        return finish(host, data, run, failures)
+    except Busy as exc:
+        run["result"] = "busy"
+        say("%s; the next run tries again" % exc)
+        return finish(host, data, run, failures)
+    except Refused as exc:
+        failures.append(str(exc))
+        return finish(host, data, run, failures)
+
+
+def finish(host, data, run, failures):
+    run["finished"] = now_text()
+    if failures:
+        run["result"] = "failed"
+        run["errors"] = failures
+    elif run["items"]:
+        run["result"] = "ok"
+    save_auto_state(host, data, run)
+    for failure in failures:
+        print("sos-adapter: automatic update: %s" % failure, file=sys.stderr, flush=True)
+    return 1 if failures else 0
+
+
+def auto_summary(run):
+    if not run:
+        return "never"
+    done = ", ".join("%s %s -> %s %s" % (i["what"], i["from"] or "-", i["to"], i["result"]) for i in run["items"])
+    return "%s: %s%s" % (run["started"], run["result"], "; " + done if done else "")
+
+
+def cmd_auto(host, args):
+    if args[:1] == ["run"]:
+        return auto_run(host)
+    if args[:1] != ["status"]:
+        raise Refused("usage: sos-adapter auto run | status [--json]")
+    mode, windows = updates_of(host.deployment)
+    data = auto_state(host)
+    enabled, active = host.systemd.state(AUTO_UNIT + ".timer")
+    todo = [{"what": i, "installed": a, "pinned": p["version"],
+             "failed": data["failed"].get(i) if same_pin(data["failed"].get(i), p) else None}
+            for i, a, p in pending(host)]
+    out = {"mode": mode, "window": windows, "window_open": in_window(windows, clock()) if windows else None,
+           "timer": {"unit": AUTO_UNIT + ".timer", "enabled": enabled, "active": active},
+           "pending": todo, "last_run": data.get("last_run"), "history": data["history"]}
+    if "--json" in args[1:]:
+        print(json.dumps(out, indent=2))
+        return 0
+    say("mode:      %s%s" % (mode, ", window %s (%s now)" % (", ".join(windows), "open" if out["window_open"] else
+                                                               "closed") if windows else ""))
+    say("timer:     %s %s, %s" % (out["timer"]["unit"], enabled, active))
+    say("last run:  %s" % auto_summary(out["last_run"]))
+    for error in (out["last_run"] or {}).get("errors", []):
+        say("  error:   %s" % error)
+    for item in todo:
+        say("pending:   %s %s -> %s%s" % (item["what"], item["installed"] or "-", item["pinned"],
+                                         "  (failed at %s, not tried again automatically)" % item["failed"]["at"]
+                                         if item["failed"] else ""))
+    return 0
+
+
 def cmd_manifest(args):
     if args[:1] != ["validate"] or len(args) < 2:
         raise Refused("usage: sos-adapter manifest validate FILE...")
@@ -2155,9 +2520,12 @@ def main(argv):
             return cmd_list(host, argv[1:])
         if argv[0] == "self":
             return cmd_self(host, argv[1:])
+        if argv[0] == "auto":
+            return cmd_auto(host, argv[1:])
         instance = argv[0]
         if not re.match(r"^[a-z][a-z0-9-]{0,31}$", instance) or len(argv) < 2 or argv[1] not in INSTANCE_COMMANDS:
-            raise Refused("usage: sos-adapter list | <instance> %s | self ... (sos-adapter --help)" % " | ".join(INSTANCE_COMMANDS))
+            raise Refused("usage: sos-adapter list | <instance> %s | self ... | auto ... (sos-adapter --help)"
+                          % " | ".join(INSTANCE_COMMANDS))
         command, rest = argv[1], argv[2:]
         if command == "update":
             offline = None
