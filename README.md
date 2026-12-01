@@ -141,7 +141,9 @@ updates:
 ```
 
 From 0.2.0 the CLI installs its own oneshot timer, `sos-adapter-update.timer` (every 15 minutes), when it is installed
-or updated, and a rollback below 0.2.0 removes it. Each run of `sos-adapter auto run`:
+or updated, and a rollback below 0.2.0 removes it. An update from a CLI before 0.2.0 is made by the old CLI, which does
+not know the timer: run `sudo sos-adapter auto run` once afterwards, it installs and enables the timer. Each run of
+`sos-adapter auto run`:
 
 1. pulls the deployment clone, fast-forward only. The merged manifest is checked first; a clone with local changes, a
    history that is not a fast-forward or a manifest the CLI refuses: nothing is pulled, nothing changes;

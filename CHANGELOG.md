@@ -9,7 +9,8 @@ no daemon and no central access.
   one or more time windows (`window: ["HH:MM-HH:MM", ...]`, the host's local time). A CLI before 0.2.0 refuses a
   manifest with `updates`, so `self update apply` and `self rollback` refuse to switch to one while the key is there.
 - `sos-adapter auto run`, started by the CLI's own oneshot timer (`sos-adapter-update.timer`, every 15 minutes,
-  installed and enabled with the CLI, removed by a rollback below 0.2.0): `git pull --ff-only` of the deployment clone,
+  installed and enabled with the CLI, removed by a rollback below 0.2.0; after an update from a CLI before 0.2.0, which
+  does not know it, run `sos-adapter auto run` once): `git pull --ff-only` of the deployment clone,
   then, in automatic mode and inside a window, `self update apply` (the rest of the run is the new CLI's) and
   `update apply` for every installed instance whose pin differs. The merged manifest is checked before the pull: a
   clone with local changes, a history that is not a fast-forward or a manifest the CLI refuses leave the clone and the

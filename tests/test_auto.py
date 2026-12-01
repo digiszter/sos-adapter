@@ -109,6 +109,17 @@ class Timer(AutoCase):
         self.sos("self", "rollback", "0.2.0", expect=0)
         self.assertTrue(os.path.exists(timer))
 
+    def test_a_run_installs_a_missing_timer(self):
+        # An update made by a CLI before 0.2.0 leaves 0.2.0 active without its timer.
+        self.running()
+        units = os.path.join(self.root, "etc", "systemd", "system")
+        for ext in (".service", ".timer"):
+            os.remove(os.path.join(units, "sos-adapter-update" + ext))
+        self.set_unit("sos-adapter-update.timer", enabled=False, active="inactive")
+        self.assertIn("enabled the automatic update timer", self.auto(0).stdout)
+        self.assertEqual(self.systemd()["sos-adapter-update.timer"], {"enabled": True, "active": "active"})
+        self.assertNotIn("enabled the automatic update timer", self.auto(0).stdout)
+
     def test_no_switch_to_a_cli_that_cannot_read_the_updates_key(self):
         self.running()
         self.pins["cli"] = self.cli("0.1.9")
