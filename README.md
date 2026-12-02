@@ -209,7 +209,12 @@ instances:
 ```
 
 Renovate updates version and digest together (`examples/deployment/renovate.json`); no automerge. The merge deploys
-nothing on a manual host; an automatic host applies it in its next window.
+nothing on a manual host; an automatic host applies it in its next window. Every pull request is checked first
+(`examples/deployment/bin/check-hosts`, the template's `check.yml`): each host file with its own pinned CLI release,
+verified against the repository's copies of the trust anchors, and that CLI's `manifest validate`, `self update plan`
+and `<instance> update plan` on a scratch root, so a wrong pin is red before the merge. The template
+(`examples/deployment/README.md`) is the start of every institution's repository: the hosts, the School OS layer, the
+check, the update proposals and the rollout stages (one designated institution first, the others after it).
 
 ## Releases
 
@@ -260,7 +265,7 @@ Adapter repositories sign their releases the same way with their own key and pri
 ## Development
 
 `./ci.sh` checks the manifests and runs the tests (`tests/`: YAML subset, schemas, archive, units, the full CLI
-lifecycle against a fake GitHub and a fake systemctl, and the release against a fake GitHub). `tests/host_trial.py` runs the same lifecycle
+lifecycle against a fake GitHub and a fake systemctl, the release and the deployment template's host check against a fake GitHub). `tests/host_trial.py` runs the same lifecycle
 with real systemd on a throwaway host (`sudo python3 tests/host_trial.py`).
 
 Manifests use a strict YAML subset: block mappings and lists, plain or quoted scalars, flow lists, comments. Quote
