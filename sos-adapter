@@ -58,20 +58,36 @@ AUTO_HISTORY = 20                    # runs kept in the automatic update's state
 
 
 def checkout_version():
-    """The version of a checkout of this repository: its newest reachable release tag vX.Y.Z (git describe), or
-    0.0.0 where git, the repository or its tags are missing (a shallow clone: git fetch --tags)."""
+    """The version of a checkout of this repository: its newest reachable release tag vX.Y.Z (git describe). A shallow
+    clone, whose history ends before that tag, takes the newest release tag not younger than its commit (once it has
+    the tags: git fetch --tags). 0.0.0 where git, the repository or the tags are missing."""
     here = os.path.dirname(os.path.realpath(__file__))
-    git = ["git", "-c", "safe.directory=" + here, "-C", here]
+
+    def git(*args):
+        return subprocess.run(["git", "-c", "safe.directory=" + here, "-C", here] + list(args), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, universal_newlines=True, check=True).stdout.strip()
+
+    release = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
     try:
-        top = subprocess.run(git + ["rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             universal_newlines=True, check=True).stdout.strip()
-        if os.path.realpath(top) != here:
+        if os.path.realpath(git("rev-parse", "--show-toplevel")) != here:
             return "0.0.0"
-        tag = subprocess.run(git + ["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"], stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, universal_newlines=True, check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+        try:
+            match = release.match(git("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"))
+            if match:
+                return "%s.%s.%s" % match.groups()
+        except subprocess.CalledProcessError:
+            pass
+        head = int(git("log", "-1", "--format=%ct", "HEAD"))
+        found = []
+        for line in git("for-each-ref", "--format=%(refname:strip=2) %(*committerdate:unix)%(committerdate:unix)",
+                        "refs/tags/v*").splitlines():
+            name, _, when = line.partition(" ")
+            match = release.match(name)
+            if match and when.strip() and int(when) <= head:
+                found.append(tuple(int(g) for g in match.groups()))
+    except (OSError, ValueError, subprocess.CalledProcessError):
         return "0.0.0"
-    return tag[1:] if re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+$", tag) else "0.0.0"
+    return "%d.%d.%d" % max(found) if found else "0.0.0"
 
 
 if VERSION == "0.0.0":

@@ -88,6 +88,37 @@ class Version(unittest.TestCase):
         # The package's stamped version wins, also inside a repository with tags.
         self.assertEqual(self.version(dist.stamp(script, "0.3.0")), "sos-adapter 0.3.0")
 
+    def test_a_shallow_clone_runs_as_the_newest_release_tag_before_its_commit_once_it_has_the_tags(self):
+        origin = os.path.join(self.tmp, "origin")
+        os.makedirs(origin)
+        with open(os.path.join(origin, "sos-adapter"), "w") as handle:
+            handle.write(read(CLI))
+        for n, (subject, tag) in enumerate((("feat: a", "v0.2.0"), ("fix: b", "v0.2.1"), ("fix: c", None))):
+            env = dict(self.env, GIT_COMMITTER_DATE="2026-12-0%d 12:00:00 +0000" % (n + 1))
+            run = ["git", "-C", origin, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                   "-c", "commit.gpgsign=false"]
+            if n == 0:
+                subprocess.run(run + ["init", "-q"], check=True, env=env)
+            subprocess.run(run + ["add", "-A"], check=True, env=env)
+            subprocess.run(run + ["commit", "-q", "--allow-empty", "-m", subject], check=True, env=env)
+            if tag:
+                subprocess.run(run + ["tag", tag], check=True, env=env)
+        clone = os.path.join(self.tmp, "clone")
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "file://" + origin, clone], check=True, env=self.env,
+                       stderr=subprocess.DEVNULL)
+        script = os.path.join(clone, "sos-adapter")
+
+        def version():
+            return subprocess.run([sys.executable, "-B", script, "--version"], env=self.env, stdout=subprocess.PIPE,
+                                  universal_newlines=True, check=True).stdout.strip()
+
+        self.assertEqual(version(), "sos-adapter 0.0.0", "no tags in a shallow clone")
+        subprocess.run(["git", "-C", clone, "fetch", "-q", "--tags"], check=True, env=self.env,
+                       stderr=subprocess.DEVNULL)
+        self.assertEqual(version(), "sos-adapter 0.2.1")
+        module = dist.cli_module(script)
+        self.assertTrue(module.cli_compatible({"compatibility": {"cli": {"min": "0.2.0", "below": "1.0.0"}}}))
+
     def test_the_build_stamps_one_version_line(self):
         self.assertIn('\nVERSION = "1.2.3"\n', dist.stamp(read(CLI), "1.2.3"))
         for bad in ("1.2", "v1.2.3", "1.2.3-rc1"):
