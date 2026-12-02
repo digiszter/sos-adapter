@@ -1,7 +1,9 @@
-# The CLI's check on every pull request and on main: ./ci.sh (the version, the manifests, the tests) on Python 3.8,
-# the oldest one supported (e.g. Ubuntu 20.04), and on a current Python 3, which also checks the YAML subset
-# and the schema validator against PyYAML and jsonschema, builds the release package and lints the shell script; then
-# the host trial as root with the runner's real systemd. A tag runs release.yml only. Every action is pinned to a commit.
+# The CLI's check on every pull request and on main: ./ci.sh (the manifests, the tests) on Python 3.8, the oldest one
+# supported (e.g. Ubuntu 20.04), and on a current Python 3, which also shows a pull request's release plan
+# (tools/release.py plan: the version its merge releases, or none; a commit that changes a release input needs a
+# Conventional Commits subject), checks the YAML subset and the schema validator against PyYAML and jsonschema, builds
+# the release package and lints the shell script; then the host trial as root with the runner's real systemd. A
+# successful run of a push to main starts release.yml. Every action is pinned to a commit.
 name: ci
 
 on:
@@ -27,10 +29,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # A pull request's release plan compares with the last release's commit.
+          fetch-depth: ${{ matrix.python != '3.x' && 1 || 0 }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+      - name: release plan
+        if: matrix.python == '3.x' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/release.py plan
       - name: shellcheck
         if: matrix.python == '3.x'
         run: shellcheck ci.sh tests/fake-journalctl

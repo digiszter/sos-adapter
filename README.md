@@ -213,11 +213,38 @@ nothing on a manual host; an automatic host applies it in its next window.
 
 ## Releases
 
-A pull request releases by bumping the version: `VERSION`, the script's `VERSION` and the top `CHANGELOG.md` entry.
-When it is merged, the release workflow on `main` builds a reproducible archive (`./ci.sh dist`), signs `SHA256SUMS`
-with an SSH key, tags the commit `vX.Y.Z` and publishes `sos-adapter-X.Y.Z.tar.gz`, `SHA256SUMS` and `SHA256SUMS.sig`.
-A push to `main` whose version is released already does nothing. Pushing the tag `vX.Y.Z` of a commit on `main` by hand
-releases the same way. Each version is released once and never replaced.
+Releases are derived, never written by hand: no pull request edits a version, a changelog or a tag.
+
+- **What releases.** The release inputs, the files the package is built from (`INPUTS` in `tools/release.py`): the
+  script (without its version line), `schemas/`, `LICENSE` and the packaging (`tools/dist.py`). The CLI uses the
+  standard library only, so it ships no dependency. Everything else releases nothing: documentation, `tests/`,
+  `examples/`, `ci.sh`, the workflows, `renovate.json` and the CI's own dependencies (`requirements-ci.txt`, the
+  pinned actions). A release is needed exactly when the inputs' digest differs from the last full published release's.
+- **The version** comes from the Conventional Commits that changed a release input since that release (a merge
+  commit counts only where it changes an input itself, by its own subject): a breaking change (`type!:` or a
+  `BREAKING CHANGE:` footer) makes the next major, `feat` the next minor, any other type the next patch. The same
+  holds for 0.x: an adapter's `compatibility.cli.below: 1.0.0` counts the whole 0.x line compatible, so a breaking
+  change of 0.x makes 1.0.0. The classification is part of the review: every pull request's
+  `check (Python 3.x)` shows the release its merge would make (`tools/release.py plan`) and fails on a commit that
+  changes a release input without a Conventional Commits subject.
+- **The release.** After each successful CI run of a push to `main`, `release.yml` takes main's newest commit with a
+  successful CI run. If its inputs differ from the last release's, it builds the package with the derived version
+  stamped into the script and a `VERSION` file (`tools/dist.py cli DIR X.Y.Z`), signs `SHA256SUMS` with the release
+  key (an SSH signature, namespace `file`, principal `release@sos-adapter`: `allowed_signers`), creates a draft
+  release with `sos-adapter-X.Y.Z.tar.gz`, `SHA256SUMS` and `SHA256SUMS.sig`, checks the uploaded digests and only
+  then publishes it, which creates the tag `vX.Y.Z` on that commit. The notes list the commits and the inputs' digest.
+  Then the published release is downloaded and verified (signature, digests, tag). With no input change, nothing is
+  released and the last release is verified once more. The CI's tests do not run again.
+- **Reliability.** Release runs wait for each other. Several quick merges are released together by the run that sees
+  them green: a run GitHub cancels while it waits loses nothing. A run that stopped leaves at most an unpublished
+  draft, which the next run (a re-run, the next merge, or *Run workflow* on `release`) replaces. A published version
+  is never replaced: the same content again is done, other content under a published version or a tag of that
+  version on another commit fails the run. Published releases are immutable on GitHub, and the `v*` tags cannot be
+  moved or deleted. The history up to 0.2.1 is `CHANGELOG.md`, later releases' notes are their changelog.
+- **A checkout** keeps `VERSION = "0.0.0"` in the script (`./ci.sh` checks it) and runs as its newest reachable
+  release tag (`git describe`), so it accepts the adapters that release accepts. A shallow clone (`--depth`) runs as
+  the newest release tag not younger than its commit once it has the tags (`git fetch --tags`); without any release
+  tag a checkout is 0.0.0 and accepts no adapter.
 
 Verify a release:
 
@@ -227,13 +254,13 @@ ssh-keygen -Y verify -f allowed_signers -I release@sos-adapter -n file -s SHA256
 sha256sum --check --strict SHA256SUMS
 ```
 
-Adapter repositories release the same way with their own key and principal (`release@<repository>`);
+Adapter repositories sign their releases the same way with their own key and principal (`release@<repository>`);
 `tools/dist.py adapter` builds and validates the package.
 
 ## Development
 
-`./ci.sh` checks version consistency and manifests and runs the tests (`tests/`: YAML subset, schemas, archive, units,
-and the full CLI lifecycle against a fake GitHub and a fake systemctl). `tests/host_trial.py` runs the same lifecycle
+`./ci.sh` checks the manifests and runs the tests (`tests/`: YAML subset, schemas, archive, units, the full CLI
+lifecycle against a fake GitHub and a fake systemctl, and the release against a fake GitHub). `tests/host_trial.py` runs the same lifecycle
 with real systemd on a throwaway host (`sudo python3 tests/host_trial.py`).
 
 Manifests use a strict YAML subset: block mappings and lists, plain or quoted scalars, flow lists, comments. Quote
