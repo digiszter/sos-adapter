@@ -6,15 +6,15 @@ host: example-host
 description: "An example adapter host"
 cli:
   repository: digiszter/sos-adapter
-  version: 0.2.0
-  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  version: 0.2.1
+  digest: sha256:da65426faca27d9daff1782b018e693ca24cf7ed0274c2f30a44e732c430bfcc
 updates:
   mode: automatic
   window: ["02:00-05:00"]
 instances:
-  counters:
-    adapter: example.counters
-    binding: example.counters/default
-    repository: example-org/adapter-example
-    version: 1.0.0
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  printers:
+    adapter: konica-minolta.printers
+    binding: core.printers/default
+    repository: digiszter/adapter-konica-minolta
+    version: 3.0.0
+    digest: sha256:34ba44f97577c258498d1f0ee8222aa0d02cc74660a70fd269a3b505a77beb30

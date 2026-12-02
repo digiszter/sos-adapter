@@ -1,0 +1,24 @@
+{
+    "require": {
+        "digiszter/adapter-google-workspace": "0.3.0",
+        "digiszter/adapter-unifi": "0.1.1"
+    },
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/digiszter/adapter-google-workspace.git",
+            "no-api": true
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/digiszter/adapter-unifi.git",
+            "no-api": true
+        }
+    ],
+    "config": {
+        "preferred-install": {
+            "digiszter/adapter-google-workspace": "source",
+            "digiszter/adapter-unifi": "source"
+        }
+    }
+}

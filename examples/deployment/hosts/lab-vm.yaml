@@ -3,6 +3,6 @@ schema: sos-adapter/deployment/v1
 host: lab-vm
 cli:
   repository: digiszter/sos-adapter
-  version: 0.1.0
-  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  version: 0.2.0
+  digest: sha256:29e10fda9942cf22b2d68b7ecb4ca7f251a496b69d278762666b24d4410fe868
 instances: {}

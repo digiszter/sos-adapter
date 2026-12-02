@@ -1,0 +1,121 @@
+{
+    "_readme": [
+        "The pinned packages of the layer's declaration (layer.json), made by deploy/native/layer.php lock:",
+        "the packages the core does not lock. Not edited by hand."
+    ],
+    "content-hash": "1093994115c3a8740c21ec1adecc389f",
+    "packages": [
+        {
+            "name": "digiszter/adapter-google-workspace",
+            "version": "0.3.0",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/digiszter/adapter-google-workspace.git",
+                "reference": "a91867dab248778917c610b8ccea79f1d86c7712"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/digiszter/adapter-google-workspace/zipball/a91867dab248778917c610b8ccea79f1d86c7712",
+                "reference": "a91867dab248778917c610b8ccea79f1d86c7712",
+                "shasum": ""
+            },
+            "require": {
+                "php": ">=8.3",
+                "school-os/module-api": "^2.3"
+            },
+            "require-dev": {
+                "guzzlehttp/psr7": "^2.7",
+                "phpstan/phpstan": "^2.1",
+                "phpunit/phpunit": "^11.0",
+                "school-os/module-testkit": "^2.3"
+            },
+            "type": "school-os-module",
+            "extra": {
+                "school-os-module": {
+                    "name": "google_workspace",
+                    "module": "SchoolOsAdapter\\GoogleWorkspace\\GoogleWorkspaceModule"
+                }
+            },
+            "autoload": {
+                "psr-4": {
+                    "SchoolOsAdapter\\GoogleWorkspace\\": "src/"
+                }
+            },
+            "autoload-dev": {
+                "psr-4": {
+                    "SchoolOsAdapter\\GoogleWorkspace\\Tests\\": "tests/"
+                }
+            },
+            "license": [
+                "Apache-2.0"
+            ],
+            "description": "The Google Workspace adapters of School OS: core.calendar on Google Calendar and core.directory on the Admin SDK Directory API, through service accounts.",
+            "keywords": [
+                "calendar",
+                "directory",
+                "google",
+                "school-os",
+                "school-os-module"
+            ],
+            "time": "2026-12-02T14:06:37+00:00"
+        },
+        {
+            "name": "digiszter/adapter-unifi",
+            "version": "0.1.1",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/digiszter/adapter-unifi.git",
+                "reference": "cf3f9a53c48a1e8afc57771700b1d9a4049654f9"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/digiszter/adapter-unifi/zipball/cf3f9a53c48a1e8afc57771700b1d9a4049654f9",
+                "reference": "cf3f9a53c48a1e8afc57771700b1d9a4049654f9",
+                "shasum": ""
+            },
+            "require": {
+                "php": ">=8.3",
+                "school-os/module-api": "^2.1"
+            },
+            "require-dev": {
+                "guzzlehttp/psr7": "^2.7",
+                "phpstan/phpstan": "^2.1",
+                "phpunit/phpunit": "^11.0",
+                "school-os/module-testkit": "^2.1"
+            },
+            "type": "school-os-module",
+            "extra": {
+                "school-os-module": {
+                    "name": "unifi_network",
+                    "module": "SchoolOsAdapter\\Unifi\\UnifiModule"
+                }
+            },
+            "autoload": {
+                "psr-4": {
+                    "SchoolOsAdapter\\Unifi\\": "src/"
+                }
+            },
+            "autoload-dev": {
+                "psr-4": {
+                    "SchoolOsAdapter\\Unifi\\Tests\\": "tests/"
+                }
+            },
+            "license": [
+                "Apache-2.0"
+            ],
+            "description": "The UniFi Network adapter of School OS's core.wifi function: room network schedules, broadcast state and join codes.",
+            "homepage": "https://github.com/digiszter/adapter-unifi",
+            "keywords": [
+                "school-os",
+                "school-os-module",
+                "unifi",
+                "wifi"
+            ],
+            "support": {
+                "issues": "https://github.com/digiszter/adapter-unifi/issues",
+                "source": "https://github.com/digiszter/adapter-unifi"
+            },
+            "time": "2026-12-02T10:23:52+00:00"
+        }
+    ]
+}

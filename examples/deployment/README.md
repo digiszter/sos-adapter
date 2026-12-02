@@ -1,0 +1,109 @@
+# An institution's deployment repository (template)
+
+The template every school's deployment repository is made from: what the school runs, pinned, in one private
+repository of its own. A release of a component changes nothing here by itself; Renovate proposes it, the check tests
+the proposal, and the merge is the school's approval. The school decides alone which versions it runs.
+
+```text
+hosts/<host>.yaml         an adapter host: the sos-adapter CLI and the adapters it runs, each a release pin
+                          (repository, version, sha256 of the package); schema: sos-adapter's deployment-v1
+trust/<owner>__<repo>.allowed_signers
+                          the release keys the check verifies with: a copy of each pinned repository's allowed_signers,
+                          the same files the hosts have in /etc/sos-adapter/trust
+school-os/layer.json      the School OS layer: the modules the school adds to the core, each by its exact version
+school-os/layer.lock      their pins (version and commit), made by School OS' deploy/native/layer.php lock, never by hand
+bin/check-hosts           the hosts' check (below)
+renovate.json             the update proposals (below)
+rollout.json              the first rollout stage's approvals (below)
+.github/workflows/check.yml     the check on every pull request
+.github/workflows/renovate.yml  this repository's Renovate run, every morning
+```
+
+## A new school
+
+1. Make a private repository in the organisation from this directory (its root is the repository's root).
+2. `hosts/`: one file per adapter host, named as its `host:` (sos-adapter's README, "Deployment manifest"). A host's
+   `/etc/sos-adapter/sos-adapter.conf` names its file in the host's clone of this repository.
+3. `trust/`: each pinned repository's `allowed_signers`, from the repository itself (never from a release), with the
+   fingerprint compared as in sos-adapter's README, "Bootstrap". A new key comes as a pull request here, before the
+   hosts get it.
+4. `school-os/`: the modules of the school's School OS (none: remove the directory). After a change of `layer.json`:
+   `php <School OS checkout>/deploy/native/layer.php lock --layer school-os`.
+5. Settings (Settings → Secrets and variables → Actions, repository level: a private repository on the Free plan does
+   not get the organisation's): `RENOVATE_APP_ID` and `RENOVATE_APP_PRIVATE_KEY` (the organisation's Renovate app,
+   installed on this repository), `SOS_READ_APP_ID` and `SOS_READ_APP_PRIVATE_KEY` (the read-only app, for School OS).
+   The organisation-wide Renovate run excludes this repository (its own run is `renovate.yml`).
+6. The rollout stage (below): the first stage keeps `rollout.json` and its approvals; a later stage removes its own
+   and extends the first stage's (`"local>OWNER/FIRST-STAGE-REPOSITORY:rollout"`).
+
+## The check
+
+`check.yml` runs on every pull request and on `main`, each job only when its files change; a job that cannot run (a
+missing variable or token) is red, never green.
+
+- **hosts** (`hosts/`, `trust/`): `bin/check-hosts` takes every host file as its host will: the file's pinned
+  sos-adapter release is downloaded and verified (the signature of `SHA256SUMS` against `trust/`, the pinned digest),
+  and that CLI's own read-only commands run on a scratch root: `manifest validate`, `self update plan` and
+  `<instance> update plan` for every instance (the release, its signature and digest, `adapter.yaml`, the CLI range
+  the adapter accepts, the binding, the units, the package's self-check). A digest that does not belong to its
+  version, a version that was never released, a key the release is not signed with, an adapter the pinned CLI does not
+  accept, a manifest key the pinned CLI does not read: red on the pull request, not a failed run on the host. What only
+  the host knows (its Python and commands, the instance's settings, its state) the host checks itself before it
+  switches.
+- **layer** (`school-os/`): School OS' own `deploy/native/layer.php` on School OS `main` (the commit the server
+  deploys next): `check` (the declaration, the ownership rule, Composer's check of the composed lock: a stale lock, a
+  key that is not the layer's, a module whose requirement the core no longer meets) and `fetch
+  --without-installation` (every package from its source, then the preflight: the target's module frame, so a module's
+  extraction merged in the wrong order is red too). The server's deploy runs the same `fetch` with its installation
+  before it changes anything.
+
+Locally, in the repository's root: `bin/check-hosts` (a private release: `GH_TOKEN=<read token>`), and for the
+layer `php <School OS checkout>/deploy/native/layer.php check --layer school-os`.
+
+A private repository on the Free plan has no required checks: the check is the reviewer's signal; the hosts' own checks
+and the deploy's `fetch` remain the gates.
+
+## Updates
+
+`renovate.yml` runs Renovate on this repository every morning (`renovate.json`):
+
+- a host's pin: one pull request per host and released package, version and digest together; a changed digest under
+  the same version is never proposed (tampering);
+- a layer module: one pull request per released module, its exact version in `layer.json` and its pin in `layer.lock`
+  made again by School OS' `layer.php lock --update <module>:<version>`, so no other module moves (School OS'
+  `deploy/native/renovate.json`); a release the core does not fit fails its lock there, and the check is red;
+- the workflows' actions: non-major updates merge themselves once the check passes; the runner image is raised by hand.
+
+The own packages (`digiszter/*`, `school-os/*`: sos-adapter, the adapters, the modules) are proposed without a wait:
+in the first stage as soon as they are released, in a later stage as soon as the first stage approved them (below);
+third-party ones wait 14 days. No pin or module merges by
+itself: the merge is the approval. A host with `updates: mode: automatic` applies a merged pin in its window, a manual
+one when its operator runs `sos-adapter … update apply`; the layer moves with the server's next deploy.
+
+## Rollout stages
+
+With several schools a release reaches one designated school first, the others only once it is right there: a later
+stage gets nothing of the own packages that the first stage has not approved.
+
+- **The first stage** is the one school whose `renovate.json` does not extend another school's `rollout.json` (the
+  template as it is): it gets every own release as soon as it is released. Its `rollout.json` holds its approvals, one
+  rule per own package: the highest version that is right here (`"allowedVersions": "<=1.0.3"`), after a rule that
+  turns every own package off. A package it does not list is not approved.
+- **A later stage** extends the first stage's approvals: `extends` in its `renovate.json` gets
+  `"local>OWNER/FIRST-STAGE-REPOSITORY:rollout"` (the Renovate app reads it), and its own `rollout.json` is removed.
+  Renovate proposes to it an own package's release only up to the first stage's approval, and nothing of a package the
+  first stage has not approved; a raised approval is proposed on Renovate's next run.
+- **Right** in the first stage means: the release's pull request merged and the check green; on its adapter hosts the
+  update applied (`sudo sos-adapter auto status`: the last run ok; `sos-adapter list`: installed equals pinned, no
+  rollback) and running as long as the school agreed (a day of use, a school week); for a layer module the server's
+  deploy through (`layer.php fetch` with its preflight, then `apply`) and the installation's own checks green.
+- **The signal** is the approval: the first stage's operator raises the package's `allowedVersions` in `rollout.json`
+  to the version that is right (a new package gets its rule after the catch-all), as a pull request, and merges it.
+  The pull request says what was checked; the merge is the first stage's statement that the release is right there.
+- **Not right**: no approval. The later stages keep the approved version; the fix comes as the next release, and the
+  first stage approves that one. The first stage itself rolls back by reverting its pin (sos-adapter's automatic
+  rollback already covers a failed switch on the host).
+
+The hosts do not report to GitHub (they pull), so the approval is a person's merge, not a machine's: the first stage's
+operator reads the signal on the hosts and the server and records it here. A later stage's merge stays its own
+approval too.
