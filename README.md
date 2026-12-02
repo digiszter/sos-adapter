@@ -242,8 +242,9 @@ Releases are derived, never written by hand: no pull request edits a version, a 
   version on another commit fails the run. Published releases are immutable on GitHub, and the `v*` tags cannot be
   moved or deleted. The history up to 0.2.1 is `CHANGELOG.md`, later releases' notes are their changelog.
 - **A checkout** keeps `VERSION = "0.0.0"` in the script (`./ci.sh` checks it) and runs as its newest reachable
-  release tag (`git describe`), so it accepts the adapters that release accepts; without the tags (a shallow clone:
-  `git fetch --tags`) it is 0.0.0 and accepts none.
+  release tag (`git describe`), so it accepts the adapters that release accepts. A shallow clone (`--depth`) runs as
+  the newest release tag not younger than its commit once it has the tags (`git fetch --tags`); without any release
+  tag a checkout is 0.0.0 and accepts no adapter.
 
 Verify a release:
 
