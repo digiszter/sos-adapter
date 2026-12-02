@@ -41,7 +41,8 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = "0.2.1"
+# The release build writes the released version here (tools/dist.py); a checkout is always 0.0.0.
+VERSION = "0.0.0"
 ADAPTER_SCHEMA = "sos-adapter/adapter/v1"
 DEPLOYMENT_SCHEMA = "sos-adapter/deployment/v1"
 SCHEMA_FILES = {ADAPTER_SCHEMA: "adapter-v1.schema.json", DEPLOYMENT_SCHEMA: "deployment-v1.schema.json"}

@@ -78,18 +78,7 @@ def adapter_release(out, version, key, edit=None, files=None, name="sos-test-ech
 
 def cli_release(out, version, key):
     """A signed release of this repository's sos-adapter as version `version`."""
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, "src")
-        os.makedirs(os.path.join(src, "schemas"))
-        for rel in dist.CLI_FILES:
-            shutil.copy(os.path.join(REPO, rel), os.path.join(src, rel))
-        with open(os.path.join(src, "VERSION"), "w") as handle:
-            handle.write(version + "\n")
-        script = os.path.join(src, "sos-adapter")
-        text = re.sub(r'(?m)^VERSION = "[^"]*"$', 'VERSION = "%s"' % version, read(script))
-        with open(script, "w") as handle:
-            handle.write(text)
-        _, digest = dist.cli(src, out)
+    _, digest = dist.cli(REPO, out, version)
     key.sign(out)
     return digest
 

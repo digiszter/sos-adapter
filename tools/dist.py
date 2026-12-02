@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Reproducible release packages for sos-adapter and for adapters.
 
-    dist.py cli OUT              sos-adapter-<VERSION>.tar.gz of this repository
+    dist.py cli OUT VERSION      sos-adapter-VERSION.tar.gz of this repository: the script with its VERSION line set to
+                                 VERSION, a VERSION file, LICENSE and the schemas (the release derives VERSION:
+                                 tools/release.py)
     dist.py adapter SRC NAME OUT NAME-<version>.tar.gz of the adapter source directory SRC (its adapter.yaml lists the
                                  files and their modes)
 
@@ -20,8 +22,11 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-CLI_FILES = ("sos-adapter", "VERSION", "README.md", "CHANGELOG.md", "LICENSE",
-             "schemas/adapter-v1.schema.json", "schemas/deployment-v1.schema.json")
+# The package's files besides the generated VERSION. Documentation is not shipped: a change of it releases nothing.
+CLI_FILES = ("sos-adapter", "LICENSE", "schemas/adapter-v1.schema.json", "schemas/deployment-v1.schema.json")
+# The checkout's version line; only a release build writes a real version.
+CLI_VERSION_LINE = re.compile(r'(?m)^VERSION = "[^"\n]*"$')
+CLI_PLACEHOLDER = 'VERSION = "0.0.0"'
 
 
 def cli_module(path=None):
@@ -106,12 +111,20 @@ def read(path):
         return handle.read()
 
 
-def cli(src, out):
-    version = read(os.path.join(src, "VERSION")).decode().strip()
-    script = read(os.path.join(src, "sos-adapter")).decode()
-    if 'VERSION = "%s"' % version not in script:
-        raise SystemExit("VERSION (%s) and sos-adapter's VERSION differ" % version)
+def stamp(script, version):
+    """The script with its one VERSION line set to version."""
+    if not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", version):
+        raise SystemExit("not a version X.Y.Z: " + version)
+    text, count = CLI_VERSION_LINE.subn('VERSION = "%s"' % version, script)
+    if count != 1:
+        raise SystemExit("sos-adapter: %d VERSION lines, not one" % count)
+    return text
+
+
+def cli(src, out, version):
     entries = [(rel, read(os.path.join(src, rel)), 0o755 if rel == "sos-adapter" else 0o644) for rel in CLI_FILES]
+    entries[0] = ("sos-adapter", stamp(entries[0][1].decode(), version).encode(), 0o755)
+    entries.append(("VERSION", (version + "\n").encode(), 0o644))
     os.makedirs(out, exist_ok=True)
     top = "sos-adapter-" + version
     digest = tarball(os.path.join(out, top + ".tar.gz"), top, entries)
@@ -140,8 +153,8 @@ def adapter(src, name, out, cli_path=None, check=True):
 
 
 def main(argv):
-    if argv[:1] == ["cli"] and len(argv) == 2:
-        path, digest = cli(HERE, argv[1])
+    if argv[:1] == ["cli"] and len(argv) == 3:
+        path, digest = cli(HERE, argv[1], argv[2])
     elif argv[:1] == ["adapter"] and len(argv) == 4:
         path, digest = adapter(argv[1], argv[2], argv[3])
     else:
