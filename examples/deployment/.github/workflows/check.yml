@@ -1,0 +1,131 @@
+# The deployment repository's check on every pull request and on main (README.md, "The check"): what a merge would
+# deploy, before the merge, so that a wrong pin or a layer the core refuses is red here and not found on a host or on
+# the server. Two jobs, each only when its files change:
+#   hosts  bin/check-hosts: every hosts/<host>.yaml with its own pinned sos-adapter release (verified against trust/)
+#          and that CLI's read-only commands: the manifest, the CLI's release, every instance's release and package.
+#   layer  School OS' own deploy/native/layer.php on School OS main (the commit the server deploys next): `check` (the
+#          declaration, the ownership rule, Composer's offline check of the composed lock) and `fetch
+#          --without-installation` (every package from its source, then the preflight: the target's module frame).
+# A check that cannot run fails, it never passes: a missing variable or token is red. Tokens (no personal token): the
+# releases and the modules with the Renovate app's token, read only (variable RENOVATE_APP_ID, secret
+# RENOVATE_APP_PRIVATE_KEY; public releases need none: without the variable the run's own token reads them); School OS
+# with the read-only app (variable SOS_READ_APP_ID, secret SOS_READ_APP_PRIVATE_KEY).
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      hosts: ${{ steps.files.outputs.hosts }}
+      layer: ${{ steps.files.outputs.layer }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: what changed
+        id: files
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # every check on a manual run, on a new branch and when the workflow or the checker changes
+          if [ "$EVENT" = workflow_dispatch ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+              changed='.github/workflows/check.yml'
+          else
+              changed="$(git diff --name-only "$BASE" HEAD)"
+          fi
+          echo "$changed"
+          hosts=false layer=false
+          grep -qE '^(hosts/|trust/|bin/check-hosts$|\.github/workflows/check\.yml$)' <<< "$changed" && hosts=true
+          grep -qE '^(school-os/|\.github/workflows/check\.yml$)' <<< "$changed" && [ -f school-os/layer.json ] && layer=true
+          echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
+          echo "layer=$layer" >> "$GITHUB_OUTPUT"
+
+  hosts:
+    needs: changes
+    if: needs.changes.outputs.hosts == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the Renovate app's token (private releases)
+        id: app
+        if: vars.RENOVATE_APP_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RENOVATE_APP_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+      - name: bin/check-hosts
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: python3 -B bin/check-hosts
+
+  layer:
+    needs: changes
+    if: needs.changes.outputs.layer == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: the apps are configured
+        env:
+          CORE_APP: ${{ vars.SOS_READ_APP_ID }}
+          MODULES_APP: ${{ vars.RENOVATE_APP_ID }}
+        run: |
+          [ -n "$CORE_APP" ] || { echo "::error::SOS_READ_APP_ID is not set: the layer is not checked"; exit 1; }
+          [ -n "$MODULES_APP" ] || { echo "::error::RENOVATE_APP_ID is not set: the layer is not checked"; exit 1; }
+      - name: the read-only app's token (School OS)
+        id: core
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.SOS_READ_APP_ID }}
+          private-key: ${{ secrets.SOS_READ_APP_PRIVATE_KEY }}
+          owner: sitya
+          repositories: digiszter
+          permission-contents: read
+      - name: the Renovate app's token (the modules)
+        id: modules
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RENOVATE_APP_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+      - name: the layer on School OS main
+        env:
+          CORE_TOKEN: ${{ steps.core.outputs.token }}
+          MODULES_TOKEN: ${{ steps.modules.outputs.token }}
+        run: |
+          core="$RUNNER_TEMP/school-os"
+          git -c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$CORE_TOKEN" | base64 -w0)" \
+              clone -q --depth 1 --branch main https://github.com/sitya/digiszter.git "$core"
+          echo "School OS main: $(git -C "$core" rev-parse HEAD); PHP $(php -r 'echo PHP_VERSION;'), $(composer --version 2>/dev/null)"
+          # the modules' git URLs (the server reads them with its own key) with the app's token, for git only (Composer's
+          # git clones inherit it)
+          export GIT_CONFIG_COUNT=3
+          export GIT_CONFIG_KEY_0="url.https://x-access-token:$MODULES_TOKEN@github.com/.insteadOf" GIT_CONFIG_VALUE_0='git@github.com:'
+          export GIT_CONFIG_KEY_1="url.https://x-access-token:$MODULES_TOKEN@github.com/.insteadOf" GIT_CONFIG_VALUE_1='ssh://git@github.com/'
+          export GIT_CONFIG_KEY_2="url.https://x-access-token:$MODULES_TOKEN@github.com/.insteadOf" GIT_CONFIG_VALUE_2='https://github.com/'
+          php "$core/deploy/native/layer.php" check --layer school-os
+          php "$core/deploy/native/layer.php" fetch --layer school-os --without-installation
