@@ -33,7 +33,8 @@ rollout.json              the holds of the first rollout stage (below)
    not get the organisation's): `RENOVATE_APP_ID` and `RENOVATE_APP_PRIVATE_KEY` (the organisation's Renovate app,
    installed on this repository), `SOS_READ_APP_ID` and `SOS_READ_APP_PRIVATE_KEY` (the read-only app, for School OS).
    The organisation-wide Renovate run excludes this repository (its own run is `renovate.yml`).
-6. The rollout stage: `renovate.json` as it is for the first stage; a later stage as below.
+6. The rollout stage (below): the first stage adds its own holds to `extends`
+   (`"local>OWNER/THIS-REPOSITORY:rollout"`); a later stage sets its wait and extends the first stage's holds.
 
 ## The check
 

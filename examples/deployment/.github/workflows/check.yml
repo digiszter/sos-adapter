@@ -43,7 +43,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          # every check on a manual run, on a new branch and when the workflow or the checker changes
+          # every check on a manual run, on a new branch and when a workflow (an action's pin) or the checker changes
           if [ "$EVENT" = workflow_dispatch ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
               changed='.github/workflows/check.yml'
           else
@@ -51,8 +51,8 @@ jobs:
           fi
           echo "$changed"
           hosts=false layer=false
-          grep -qE '^(hosts/|trust/|bin/check-hosts$|\.github/workflows/check\.yml$)' <<< "$changed" && hosts=true
-          grep -qE '^(school-os/|\.github/workflows/check\.yml$)' <<< "$changed" && [ -f school-os/layer.json ] && layer=true
+          grep -qE '^(hosts/|trust/|bin/check-hosts$|\.github/workflows/)' <<< "$changed" && hosts=true
+          grep -qE '^(school-os/|\.github/workflows/)' <<< "$changed" && [ -f school-os/layer.json ] && layer=true
           echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
           echo "layer=$layer" >> "$GITHUB_OUTPUT"
 
