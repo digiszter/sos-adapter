@@ -1,5 +1,45 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "The holds of the first rollout stage (README.md, \"Rollout stages\"): a release of an own package that is not right here is held back from every later stage, whose renovate.json extends this file. One rule per held release, e.g. {\"matchPackageNames\": [\"digiszter/adapter-predor\"], \"allowedVersions\": \"!/^1\\\\.0\\\\.3$/\"}. Unused in a later stage.",
-  "packageRules": []
+  "description": [
+    "The first rollout stage's approvals (README.md, \"Rollout stages\"): the highest version of each own package that is right here. Every later stage extends this file: it gets no own package that is not listed here, and of a listed one no version above its approval.",
+    "Raised by a pull request here once a release is right in this school (README.md, \"Rollout stages\"); its merge is the signal the later stages wait for. Not extended by the first stage itself."
+  ],
+  "packageRules": [
+    {
+      "description": "Nothing of the own packages before the first stage approves it.",
+      "matchPackageNames": [
+        "digiszter/**",
+        "school-os/**"
+      ],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": [
+        "digiszter/sos-adapter"
+      ],
+      "enabled": true,
+      "allowedVersions": "<=0.2.1"
+    },
+    {
+      "matchPackageNames": [
+        "digiszter/adapter-konica-minolta"
+      ],
+      "enabled": true,
+      "allowedVersions": "<=3.0.0"
+    },
+    {
+      "matchPackageNames": [
+        "digiszter/adapter-google-workspace"
+      ],
+      "enabled": true,
+      "allowedVersions": "<=0.3.0"
+    },
+    {
+      "matchPackageNames": [
+        "digiszter/adapter-unifi"
+      ],
+      "enabled": true,
+      "allowedVersions": "<=0.1.1"
+    }
+  ]
 }

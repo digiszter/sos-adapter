@@ -2,7 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
     "The institution's release pins (README.md, \"Updates\"): the adapter hosts (hosts/*.yaml), every released sos-adapter and adapter version with the sha256 of its package, and the School OS layer's modules (school-os/layer.json, layer.lock), every released module version with its pin made again by School OS' layer.php for that module only; both read from GitHub's release API (private repositories too). No automerge for them: the merge is the approval. The layer's part is School OS' template (deploy/native/renovate.json) and needs the School OS checkout .github/workflows/renovate.yml mounts.",
-    "The rollout stage (README.md, \"Rollout stages\") is the own packages' minimumReleaseAge: 0 days in the first stage; a later stage waits for the first one and extends its rollout.json (its holds). Third-party updates (the workflows' actions) wait 14 days."
+    "The rollout stage (README.md, \"Rollout stages\"): the first stage gets the own packages as soon as they are released; a later stage extends the first stage's rollout.json and gets only what the first stage approved there. Third-party updates (the workflows' actions) wait 14 days."
   ],
   "extends": [
     ":disableDependencyDashboard",
@@ -102,7 +102,7 @@
       ]
     },
     {
-      "description": "The rollout stage: the own packages (sos-adapter, the adapters, the modules) at once in the first stage; a later stage sets its wait here (README.md, \"Rollout stages\").",
+      "description": "The own packages (sos-adapter, the adapters, the modules) at once: in the first stage as released, in a later stage as approved by the first one (README.md, \"Rollout stages\").",
       "matchPackageNames": [
         "digiszter/**",
         "school-os/**"

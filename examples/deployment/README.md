@@ -14,7 +14,7 @@ school-os/layer.json      the School OS layer: the modules the school adds to th
 school-os/layer.lock      their pins (version and commit), made by School OS' deploy/native/layer.php lock, never by hand
 bin/check-hosts           the hosts' check (below)
 renovate.json             the update proposals (below)
-rollout.json              the holds of the first rollout stage (below)
+rollout.json              the first rollout stage's approvals (below)
 .github/workflows/check.yml     the check on every pull request
 .github/workflows/renovate.yml  this repository's Renovate run, every morning
 ```
@@ -33,8 +33,8 @@ rollout.json              the holds of the first rollout stage (below)
    not get the organisation's): `RENOVATE_APP_ID` and `RENOVATE_APP_PRIVATE_KEY` (the organisation's Renovate app,
    installed on this repository), `SOS_READ_APP_ID` and `SOS_READ_APP_PRIVATE_KEY` (the read-only app, for School OS).
    The organisation-wide Renovate run excludes this repository (its own run is `renovate.yml`).
-6. The rollout stage (below): the first stage adds its own holds to `extends`
-   (`"local>OWNER/THIS-REPOSITORY:rollout"`); a later stage sets its wait and extends the first stage's holds.
+6. The rollout stage (below): the first stage keeps `rollout.json` and its approvals; a later stage removes its own
+   and extends the first stage's (`"local>OWNER/FIRST-STAGE-REPOSITORY:rollout"`).
 
 ## The check
 
@@ -74,31 +74,36 @@ and the deploy's `fetch` remain the gates.
   `deploy/native/renovate.json`); a release the core does not fit fails its lock there, and the check is red;
 - the workflows' actions: non-major updates merge themselves once the check passes; the runner image is raised by hand.
 
-The own packages (`digiszter/*`, `school-os/*`: sos-adapter, the adapters, the modules) are proposed as soon as they
-are released (`minimumReleaseAge` 0 days in the first stage); third-party ones wait 14 days. No pin or module merges by
+The own packages (`digiszter/*`, `school-os/*`: sos-adapter, the adapters, the modules) are proposed without a wait:
+in the first stage as soon as they are released, in a later stage as soon as the first stage approved them (below);
+third-party ones wait 14 days. No pin or module merges by
 itself: the merge is the approval. A host with `updates: mode: automatic` applies a merged pin in its window, a manual
 one when its operator runs `sos-adapter … update apply`; the layer moves with the server's next deploy.
 
 ## Rollout stages
 
-With several schools a release reaches one designated school first, the others only once it is right there.
+With several schools a release reaches one designated school first, the others only once it is right there: a later
+stage gets nothing of the own packages that the first stage has not approved.
 
-- **The first stage** is the school whose `renovate.json` keeps the own packages' `minimumReleaseAge` at `"0 days"`
-  (the template as it is), and whose `extends` gets its own holds, `"local>OWNER/THIS-REPOSITORY:rollout"`, so that a
-  release it held is not proposed to it again. There is one first stage.
-- **A later stage** waits and follows the first stage's holds: in its `renovate.json` the own packages' rule says
-  `"minimumReleaseAge": "7 days"` (the agreed wait), and `extends` gets `"local>OWNER/FIRST-STAGE-REPOSITORY:rollout"`
-  (the first stage's `rollout.json`; the Renovate app reads it).
-- **Right** in the first stage means, within the wait: the pull request merged and the check green; on its adapter
-  hosts the update applied (`sudo sos-adapter auto status`: the last run ok; `sos-adapter list`: installed equals
-  pinned, no rollback); for a layer module the server's deploy through (`layer.php fetch` with its preflight, then
-  `apply`) and the installation's own checks green.
-- **Not right**: the first stage's operator adds a hold to its `rollout.json`, one rule per release, e.g.
-  `{"matchPackageNames": ["digiszter/adapter-predor"], "allowedVersions": "!/^1\\.0\\.3$/"}`, and merges it. The
-  later stages never get that release (an open proposal of it is closed by Renovate's next run); the fix comes as the
-  next release. The first stage itself rolls back by reverting its pin (sos-adapter's automatic rollback already covers
-  a failed switch on the host).
+- **The first stage** is the one school whose `renovate.json` does not extend another school's `rollout.json` (the
+  template as it is): it gets every own release as soon as it is released. Its `rollout.json` holds its approvals, one
+  rule per own package: the highest version that is right here (`"allowedVersions": "<=1.0.3"`), after a rule that
+  turns every own package off. A package it does not list is not approved.
+- **A later stage** extends the first stage's approvals: `extends` in its `renovate.json` gets
+  `"local>OWNER/FIRST-STAGE-REPOSITORY:rollout"` (the Renovate app reads it), and its own `rollout.json` is removed.
+  Renovate proposes to it an own package's release only up to the first stage's approval, and nothing of a package the
+  first stage has not approved; a raised approval is proposed on Renovate's next run.
+- **Right** in the first stage means: the release's pull request merged and the check green; on its adapter hosts the
+  update applied (`sudo sos-adapter auto status`: the last run ok; `sos-adapter list`: installed equals pinned, no
+  rollback) and running as long as the school agreed (a day of use, a school week); for a layer module the server's
+  deploy through (`layer.php fetch` with its preflight, then `apply`) and the installation's own checks green.
+- **The signal** is the approval: the first stage's operator raises the package's `allowedVersions` in `rollout.json`
+  to the version that is right (a new package gets its rule after the catch-all), as a pull request, and merges it.
+  The pull request says what was checked; the merge is the first stage's statement that the release is right there.
+- **Not right**: no approval. The later stages keep the approved version; the fix comes as the next release, and the
+  first stage approves that one. The first stage itself rolls back by reverting its pin (sos-adapter's automatic
+  rollback already covers a failed switch on the host).
 
-The wait is the time the first stage has to find a problem: a later stage gets a release the first stage has not
-held after the wait, even if the first stage has not merged it yet. Its merge stays a person's approval, so the
-proposal says nothing more than "released, waited, not held".
+The hosts do not report to GitHub (they pull), so the approval is a person's merge, not a machine's: the first stage's
+operator reads the signal on the hosts and the server and records it here. A later stage's merge stays its own
+approval too.
