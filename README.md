@@ -220,10 +220,11 @@ Releases are derived, never written by hand: no pull request edits a version, a 
   standard library only, so it ships no dependency. Everything else releases nothing: documentation, `tests/`,
   `examples/`, `ci.sh`, the workflows, `renovate.json` and the CI's own dependencies (`requirements-ci.txt`, the
   pinned actions). A release is needed exactly when the inputs' digest differs from the last full published release's.
-- **The version** comes from the Conventional Commits that changed a release input since that release: a breaking
-  change (`type!:` or a `BREAKING CHANGE:` footer) makes the next major, `feat` the next minor, any other type the next
-  patch. The same holds for 0.x: an adapter's `compatibility.cli.below: 1.0.0` counts the whole 0.x line compatible,
-  so a breaking change of 0.x makes 1.0.0. The classification is part of the review: every pull request's
+- **The version** comes from the Conventional Commits that changed a release input since that release (a merge
+  commit counts only where it changes an input itself, by its own subject): a breaking change (`type!:` or a
+  `BREAKING CHANGE:` footer) makes the next major, `feat` the next minor, any other type the next patch. The same
+  holds for 0.x: an adapter's `compatibility.cli.below: 1.0.0` counts the whole 0.x line compatible, so a breaking
+  change of 0.x makes 1.0.0. The classification is part of the review: every pull request's
   `check (Python 3.x)` shows the release its merge would make (`tools/release.py plan`) and fails on a commit that
   changes a release input without a Conventional Commits subject.
 - **The release.** After each successful CI run of a push to `main`, `release.yml` takes main's newest commit with a
@@ -239,8 +240,10 @@ Releases are derived, never written by hand: no pull request edits a version, a 
   draft, which the next run (a re-run, the next merge, or *Run workflow* on `release`) replaces. A published version
   is never replaced: the same content again is done, other content under a published version or a tag of that
   version on another commit fails the run. Published releases are immutable on GitHub, and the `v*` tags cannot be
-  moved or deleted. The checkout's script always says `VERSION = "0.0.0"` (`./ci.sh` checks it); the history up to
-  0.2.1 is `CHANGELOG.md`, later releases' notes are their changelog.
+  moved or deleted. The history up to 0.2.1 is `CHANGELOG.md`, later releases' notes are their changelog.
+- **A checkout** keeps `VERSION = "0.0.0"` in the script (`./ci.sh` checks it) and runs as its newest reachable
+  release tag (`git describe`), so it accepts the adapters that release accepts; without the tags (a shallow clone:
+  `git fetch --tags`) it is 0.0.0 and accepts none.
 
 Verify a release:
 
