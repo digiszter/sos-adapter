@@ -1,0 +1,5 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "The holds of the first rollout stage (README.md, \"Rollout stages\"): a release of an own package that is not right here is held back from every later stage, whose renovate.json extends this file. One rule per held release, e.g. {\"matchPackageNames\": [\"digiszter/adapter-predor\"], \"allowedVersions\": \"!/^1\\\\.0\\\\.3$/\"}. Unused in a later stage.",
+  "packageRules": []
+}

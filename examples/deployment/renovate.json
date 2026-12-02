@@ -1,12 +1,20 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "The institution's adapter hosts (hosts/*.yaml): every released sos-adapter and adapter version moves with the sha256 of its package, read from GitHub's release API (private repositories too). No automerge: the merge is the approval; a host applies a merged pin when its operator runs sos-adapter there or, with `updates: mode: automatic` in its manifest, by itself in its update window.",
+  "description": [
+    "The institution's release pins (README.md, \"Updates\"): the adapter hosts (hosts/*.yaml), every released sos-adapter and adapter version with the sha256 of its package, and the School OS layer's modules (school-os/layer.json, layer.lock), every released module version with its pin made again by School OS' layer.php for that module only; both read from GitHub's release API (private repositories too). No automerge for them: the merge is the approval. The layer's part is School OS' template (deploy/native/renovate.json) and needs the School OS checkout .github/workflows/renovate.yml mounts.",
+    "The rollout stage (README.md, \"Rollout stages\") is the own packages' minimumReleaseAge: 0 days in the first stage; a later stage waits for the first one and extends its rollout.json (its holds). Third-party updates (the workflows' actions) wait 14 days."
+  ],
   "extends": [
-    ":disableDependencyDashboard"
+    ":disableDependencyDashboard",
+    "helpers:pinGitHubActionDigests"
   ],
   "enabledManagers": [
-    "custom.regex"
+    "custom.regex",
+    "github-actions"
   ],
+  "minimumReleaseAge": "14 days",
+  "internalChecksFilter": "strict",
+  "prHourlyLimit": 0,
   "customDatasources": {
     "sos-release": {
       "defaultRegistryUrlTemplate": "https://api.github.com/repos/{{packageName}}/releases?per_page=100",
@@ -19,7 +27,7 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "A release pin of a deployment manifest: repository, version and digest on consecutive lines.",
+      "description": "An adapter host's release pin: repository, version and digest on consecutive lines (bin/check-hosts reads the CLI's the same way).",
       "managerFilePatterns": [
         "/^hosts/[a-z][a-z0-9-]*\\.yaml$/"
       ],
@@ -28,6 +36,20 @@
       ],
       "datasourceTemplate": "custom.sos-release",
       "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "A module of the layer: its require line in school-os/layer.json (the require block only; the repositories and preferred-install lines are not versions).",
+      "managerFilePatterns": [
+        "/^school-os/layer\\.json$/"
+      ],
+      "matchStringsStrategy": "recursive",
+      "matchStrings": [
+        "\"require\"\\s*:\\s*\\{[^}]*\\}",
+        "\"(?<depName>[a-z0-9_.-]+/[a-z0-9_.-]+)\"\\s*:\\s*\"(?<currentValue>[^\"]+)\""
+      ],
+      "datasourceTemplate": "custom.sos-release",
+      "versioningTemplate": "composer"
     }
   ],
   "packageRules": [
@@ -43,15 +65,75 @@
     },
     {
       "description": "One pull request per released package and host: every host is updated on its own.",
-      "matchManagers": [
-        "custom.regex"
+      "matchFileNames": [
+        "hosts/**"
       ],
       "additionalBranchPrefix": "{{replace '^hosts/|\\.yaml$' '' packageFile}}-",
       "commitMessageSuffix": "on {{replace '^hosts/|\\.yaml$' '' packageFile}}",
+      "automerge": false,
+      "prBodyNotes": [
+        "This merge is the approval. A host with `updates: mode: automatic` in its file applies it by itself in its update window (`sudo sos-adapter auto status` there). On a host with manual updates: `git -C <clone> pull`, then `sos-adapter <instance> update plan` (or `sos-adapter self update plan`), read the release notes, then `update apply`."
+      ]
+    },
+    {
+      "description": "One pull request per released module: its version and its pin together, the lock by the core's layer.php for that module only (School OS' deploy/native/renovate.json).",
+      "matchFileNames": [
+        "school-os/layer.json"
+      ],
+      "rangeStrategy": "replace",
+      "automerge": false,
+      "additionalBranchPrefix": "school-os-",
+      "commitMessageSuffix": "in the School OS layer",
+      "postUpgradeTasks": {
+        "commands": [
+          "php /opt/school-os/deploy/native/layer.php lock --layer school-os --update {{{depName}}}:{{{newVersion}}}"
+        ],
+        "installTools": {
+          "php": {},
+          "composer": {}
+        },
+        "fileFilters": [
+          "school-os/layer.lock"
+        ],
+        "executionMode": "update"
+      },
+      "prBodyNotes": [
+        "This merge is the approval; it deploys nothing by itself. The deploy runs `layer.php fetch`, with its preflight, before it changes anything: a module this core does not fit, or a module's extraction merged in the wrong order, stops there with the running installation unchanged."
+      ]
+    },
+    {
+      "description": "The rollout stage: the own packages (sos-adapter, the adapters, the modules) at once in the first stage; a later stage sets its wait here (README.md, \"Rollout stages\").",
+      "matchPackageNames": [
+        "digiszter/**",
+        "school-os/**"
+      ],
+      "minimumReleaseAge": "0 days"
+    },
+    {
+      "description": "The workflows' actions: non-major updates in one pull request, merged once the check passes; a major one waits for a person.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "workflow actions",
+      "groupSlug": "actions",
+      "automerge": true,
+      "automergeType": "pr"
+    },
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
       "automerge": false
+    },
+    {
+      "description": "The runner image is raised by hand: the layer's check runs School OS' layer.php on its PHP.",
+      "matchDatasources": [
+        "github-runners"
+      ],
+      "enabled": false
     }
-  ],
-  "prBodyNotes": [
-    "This merge is the approval. A host with `updates: mode: automatic` applies it by itself in its update window (`sos-adapter auto status`). On a manual host: `git -C <clone> pull`, then `sos-adapter <instance> update plan` (or `sos-adapter self update plan`), read the release notes, then `update apply`."
   ]
 }

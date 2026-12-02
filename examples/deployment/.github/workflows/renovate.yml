@@ -1,0 +1,85 @@
+# This repository's Renovate run (README.md, "Updates"), every morning and on demand, as the organisation's Renovate app
+# (variable RENOVATE_APP_ID, secret RENOVATE_APP_PRIVATE_KEY; Contents, Pull requests, Workflows, Issues and Commit
+# statuses read and write): a pull request per host and released package, and per released module of the School OS
+# layer, by renovate.json. The layer's lock is School OS' own layer.php: a shallow checkout of School OS main (the commit
+# the server deploys), read with the read-only app (variable SOS_READ_APP_ID, secret SOS_READ_APP_PRIVATE_KEY) and
+# mounted read only at /opt/school-os; the modules are read with the run's own token (Renovate rewrites the layer's
+# GitHub URLs with it). Without the read-only app the layer is skipped with a warning, the hosts' pins are not. A
+# pull request deploys nothing: its merge is the approval. An organisation-wide Renovate run leaves this repository to
+# this one (its autodiscover filter excludes it).
+name: renovate
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: the app's token
+        id: app
+        if: vars.RENOVATE_APP_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.RENOVATE_APP_ID }}
+          private-key: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      # the layer is optional here: a failing read-only app (key, installation) skips the layer, never the hosts' pins
+      - name: the read-only app's token (School OS)
+        id: core
+        if: vars.RENOVATE_APP_ID != '' && vars.SOS_READ_APP_ID != ''
+        continue-on-error: true
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.SOS_READ_APP_ID }}
+          private-key: ${{ secrets.SOS_READ_APP_PRIVATE_KEY }}
+          owner: sitya
+          repositories: digiszter
+          permission-contents: read
+      - name: the School OS checkout the layer is locked on
+        if: steps.core.outputs.token != ''
+        continue-on-error: true
+        env:
+          CORE_TOKEN: ${{ steps.core.outputs.token }}
+        run: |
+          git -c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$CORE_TOKEN" | base64 -w0)" \
+              clone -q --depth 1 --branch main https://github.com/sitya/digiszter.git "$RUNNER_TEMP/school-os"
+          echo "School OS: $(git -C "$RUNNER_TEMP/school-os" rev-parse HEAD)"
+      - name: renovate
+        env:
+          RENOVATE_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [ -z "$RENOVATE_TOKEN" ]; then
+              echo "::notice::RENOVATE_APP_ID is not set: nothing to do"
+              exit 0
+          fi
+          bot="${APP_SLUG}[bot]"
+          id=$(GH_TOKEN="$RENOVATE_TOKEN" gh api "users/$bot" --jq .id)
+          image=renovate/renovate:45.3.2@sha256:d0358088501c7665688673c8932474b02517941703a16e970e8b4fcf235299cb
+          common=(-e RENOVATE_TOKEN -e LOG_LEVEL=info -e RENOVATE_REPOSITORIES="$REPOSITORY"
+              -e RENOVATE_PLATFORM=github -e RENOVATE_ONBOARDING=false -e RENOVATE_REQUIRE_CONFIG=required
+              -e RENOVATE_USERNAME="$bot" -e RENOVATE_GIT_AUTHOR="$bot <$id+$bot@users.noreply.github.com>")
+          if [ -d "$RUNNER_TEMP/school-os/.git" ]; then
+              # the core's git calls read no global git configuration: the checkout belongs to the image's user
+              sudo chown -R "$(docker run --rm --entrypoint id "$image" -u)" "$RUNNER_TEMP/school-os"
+              allowed='["^php /opt/school-os/deploy/native/layer\\.php lock --layer school-os --update [a-z0-9_.-]+/[a-z0-9_.-]+:[0-9]+\\.[0-9]+\\.[0-9]+$"]'
+              docker run --rm "${common[@]}" -v "$RUNNER_TEMP/school-os:/opt/school-os:ro" \
+                  -e RENOVATE_BINARY_SOURCE=global -e RENOVATE_ALLOWED_COMMANDS="$allowed" \
+                  "$image" bash -ec 'install-tool php 8.3.37 > /dev/null && install-tool composer 2.11.3 > /dev/null && exec renovate'
+          else
+              echo "::warning::no School OS checkout (SOS_READ_APP_ID unset, or the read-only app failed): the School OS layer is skipped"
+              docker run --rm "${common[@]}" \
+                  -e RENOVATE_CONFIG='{"packageRules": [{"matchFileNames": ["school-os/layer.json"], "enabled": false}]}' "$image"
+          fi
