@@ -1,5 +1,8 @@
 # Changelog
 
+The entries up to 0.2.1 only. From then on, each release's notes on GitHub are its changelog: the release workflow
+writes them from the commits that changed a release input (README.md, "Releases"); nothing is added here by hand.
+
 ## 0.2.1
 
 `auto run` downloads and checks every pending update (the signature, the digest, the package, an instance's readable
