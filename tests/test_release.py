@@ -325,6 +325,31 @@ class Release(unittest.TestCase):
             self.assertTrue(notes.startswith("## %s\n" % version))
             self.git("reset", "-q", "--hard", self.first)
 
+    def test_a_merge_counts_by_its_own_change_and_its_branch_by_its_commits(self):
+        # A pull request merged with a merge commit: its commits make the version, the merge itself changes nothing.
+        self.git("checkout", "-q", "-b", "pr")
+        fix = self.commit("fix: a", self.edit("sos-adapter", "print(", "print(1, "))
+        self.git("checkout", "-q", "main")
+        self.commit("docs: b", {"README.md": "# b\n"})
+        self.git("merge", "-q", "--no-ff", "pr", "-m", "Merge pull request #1 from owner/pr")
+        code, _, values, notes = self.plan()
+        self.assertEqual((code, values["version"]), (0, "0.1.1"))
+        self.assertIn("- fix: a (%s)" % fix[:12], notes)
+        self.assertNotIn("Merge pull request", notes)
+        # A merge that changes a release input itself counts by its own subject: here a breaking change.
+        self.git("checkout", "-q", "-b", "docs")
+        self.commit("docs: c", {"README.md": "# c\n"})
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "--no-commit", "docs")
+        self.write(self.edit("sos-adapter", "print(", "print(2, "))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feat!: drop the old manifest")
+        merge = self.git("rev-parse", "HEAD")
+        code, _, values, notes = self.plan()
+        self.assertEqual((code, values["version"]), (0, "1.0.0"))
+        self.assertIn("- feat!: drop the old manifest (%s)" % merge[:12], notes)
+        self.assertNotIn("docs: c", notes)
+
     def test_a_pull_request_needs_conventional_subjects_where_it_changes_a_release_input(self):
         self.commit("Update the README", {"README.md": "# x\n"})
         self.assertEqual(self.plan()[0], 0, "a documentation commit needs no type")

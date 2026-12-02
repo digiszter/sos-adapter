@@ -79,10 +79,18 @@ def inputs_digest(ref):
 
 
 def commits(base, ref):
-    """The non-merge commits after base up to ref that change a release input, oldest first: (sha, subject, body)."""
+    """The commits after base up to ref that change a release input themselves, oldest first: (sha, subject, body).
+    A merge counts where its result differs from every parent's: a change made in the merge itself."""
     span = ref if base is None else "%s..%s" % (base, ref)
-    out = git("log", "--reverse", "--no-merges", "--format=%H%x00%s%x00%b%x1e", span, "--", *INPUTS)
-    return [tuple(item.strip("\n").split("\0", 2)) for item in out.split("\x1e") if item.strip()]
+    out = []
+    for item in git("log", "--reverse", "--topo-order", "--format=%H%x00%P%x00%s%x00%b%x1e", span).split("\x1e"):
+        if not item.strip():
+            continue
+        sha, parents, subject, body = item.strip("\n").split("\0", 3)
+        kind = "--cc" if len(parents.split()) > 1 else "--root"
+        if git("diff-tree", "-r", "--no-commit-id", "--name-only", kind, sha, "--", *INPUTS).strip():
+            out.append((sha, subject, body))
+    return out
 
 
 def bump_of(subject, body):
@@ -253,6 +261,9 @@ def plan(main=False):
             bump = "patch"
         level = max(level, BUMPS.index(bump))
         out["commits"].append((sha, subject, bump))
+    if level < 0:
+        out["problems"].append("the release inputs changed, but no commit after %s changes them itself"
+                               % ("v" + out["last"] if last else "the start"))
     bump = BUMPS[max(level, 0)]
     out.update(release=True, bump=bump, version=text(next_version(last[0] if last else (0, 0, 0), bump)),
                reason="the release inputs changed since %s" % ("v" + out["last"] if last else "the start"))
