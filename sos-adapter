@@ -41,7 +41,8 @@ import urllib.parse
 import urllib.request
 import zlib
 
-# The release build writes the released version here (tools/dist.py); a checkout is always 0.0.0.
+# The release build writes the released version here (tools/dist.py). A checkout keeps 0.0.0 and runs as its newest
+# release tag (checkout_version below): it holds at least that release.
 VERSION = "0.0.0"
 ADAPTER_SCHEMA = "sos-adapter/adapter/v1"
 DEPLOYMENT_SCHEMA = "sos-adapter/deployment/v1"
@@ -54,6 +55,27 @@ EXIT_PENDING = 3                     # update check: the installed version is no
 AUTO_SINCE = "0.2.0"                 # the first CLI version with `auto run` and the `updates` key of the manifest
 AUTO_UNIT = "sos-adapter-update"     # the CLI's own oneshot service and timer (sos-adapter auto run)
 AUTO_HISTORY = 20                    # runs kept in the automatic update's state (those that did or failed something)
+
+
+def checkout_version():
+    """The version of a checkout of this repository: its newest reachable release tag vX.Y.Z (git describe), or
+    0.0.0 where git, the repository or its tags are missing (a shallow clone: git fetch --tags)."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    git = ["git", "-c", "safe.directory=" + here, "-C", here]
+    try:
+        top = subprocess.run(git + ["rev-parse", "--show-toplevel"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             universal_newlines=True, check=True).stdout.strip()
+        if os.path.realpath(top) != here:
+            return "0.0.0"
+        tag = subprocess.run(git + ["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "0.0.0"
+    return tag[1:] if re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+$", tag) else "0.0.0"
+
+
+if VERSION == "0.0.0":
+    VERSION = checkout_version()
 GIT_TIMEOUT = 120
 MAX_MANIFEST = 64 * 1024
 MAX_JSON = 4 * 1024 * 1024

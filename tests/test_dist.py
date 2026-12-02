@@ -1,14 +1,18 @@
-"""The release archive is the same bytes on every Python the CI runs (3.8 and the newest): the hash below is fixed."""
+"""The release archive is the same bytes on every Python the CI runs (3.8 and the newest): the hash below is fixed.
+The version: a package carries the one the build stamped, a checkout runs as its newest release tag."""
 
 import gzip
 import hashlib
 import io
 import os
+import shutil
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 
-from fakes import dist
+from fakes import CLI, dist, read
 
 ENTRIES = [
     ("bin/tool", b"#!/bin/sh\necho tool\n", 0o755),
@@ -49,6 +53,48 @@ class Reproducible(unittest.TestCase):
 
 
 GOLDEN = "ca3f3bc0a65f9abdc6f18d0065052ad0972bfa0f919c45f9906801c941e9bf2d"
+
+
+class Version(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sos-adapter-version-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.tmp, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "-c", "commit.gpgsign=false"] + list(args), check=True, env=self.env, stdout=subprocess.DEVNULL)
+
+    def version(self, text):
+        with open(os.path.join(self.tmp, "sos-adapter"), "w") as handle:
+            handle.write(text)
+        out = subprocess.run([sys.executable, "-B", os.path.join(self.tmp, "sos-adapter"), "--version"], env=self.env,
+                             stdout=subprocess.PIPE, universal_newlines=True, check=True).stdout
+        return out.strip()
+
+    def test_a_checkout_runs_as_its_newest_release_tag_and_accepts_what_that_release_accepts(self):
+        script = read(CLI)
+        self.assertEqual(self.version(script), "sos-adapter 0.0.0", "no repository")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "feat: a")
+        self.assertEqual(self.version(script), "sos-adapter 0.0.0", "no release tag (a shallow clone)")
+        self.git("tag", "v0.2.1")
+        self.git("commit", "-q", "--allow-empty", "-m", "fix: b")
+        self.assertEqual(self.version(script), "sos-adapter 0.2.1")
+        module = dist.cli_module(os.path.join(self.tmp, "sos-adapter"))
+        self.assertTrue(module.cli_compatible({"compatibility": {"cli": {"min": "0.2.0", "below": "1.0.0"}}}))
+        self.assertFalse(module.cli_compatible({"compatibility": {"cli": {"min": "0.3.0", "below": "1.0.0"}}}))
+        # The package's stamped version wins, also inside a repository with tags.
+        self.assertEqual(self.version(dist.stamp(script, "0.3.0")), "sos-adapter 0.3.0")
+
+    def test_the_build_stamps_one_version_line(self):
+        self.assertIn('\nVERSION = "1.2.3"\n', dist.stamp(read(CLI), "1.2.3"))
+        for bad in ("1.2", "v1.2.3", "1.2.3-rc1"):
+            with self.assertRaises(SystemExit):
+                dist.stamp(read(CLI), bad)
+        with self.assertRaises(SystemExit):
+            dist.stamp('VERSION = "0.0.0"\nVERSION = "0.0.0"\n', "1.2.3")
 
 
 if __name__ == "__main__":
