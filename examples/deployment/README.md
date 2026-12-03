@@ -34,7 +34,8 @@ rollout.json              the first rollout stage's approvals (below)
    not get the organisation's): `RENOVATE_APP_ID` and `RENOVATE_APP_PRIVATE_KEY` (the organisation's Renovate app,
    installed on this repository), `SOS_READ_APP_ID` and `SOS_READ_APP_PRIVATE_KEY` (the read-only app, for School OS).
    The Renovate app needs, besides Contents, Pull requests, Workflows, Issues and Commit statuses (read and write),
-   **Checks: read**: Renovate merges a pull request only once it sees the check green, and without that permission it
+   **Checks: read** (a permission of the app itself, set once by its owner in the app's settings and accepted on the
+   organisation's installation, not a repository setting): Renovate merges a pull request only once it sees the check green, and without that permission it
    sees no check at all, so nothing merges and no layer pull request opens (the run warns). The repository's "Allow
    auto-merge" and required checks are not used (a private repository on the Free plan has no required checks):
    Renovate itself merges, with the app's token.
@@ -97,7 +98,7 @@ check, or no finished check, keeps it open; Renovate's own statuses never count 
   of its rebase box could, until the next morning's run closes it, below).
   - A release the core does not fit fails its lock, or the check (the core refuses the layer at `check` or `fetch`):
     no pull request, a warning in the run (`<branch>: the School OS layer's lock failed`, `<branch>: its check
-    failed`); the branch is made again and tried every morning, and the pull request opens on the morning both pass.
+    failed or was cancelled`); the branch is made again and tried every morning, and the pull request opens on the morning both pass.
     In the release's first two hours Renovate stops this repository's run instead (the hosts' pins wait for the next
     one).
   - Another layer pull request merged first: the next morning's run closes the other open layer pull requests
@@ -108,7 +109,9 @@ check, or no finished check, keeps it open; Renovate's own statuses never count 
 - the workflows' actions: non-major updates merge themselves once the check passes; the runner image is raised by hand.
 
 A pull request is rebased only when it conflicts: a merge on another host does not change a host's check, and a layer
-branch made on an older layer is made again by the morning's run (above). A Renovate run stops at its second merge
+branch made on an older layer is made again by the morning's run (above). Two pins of the same host (the CLI and an
+adapter) are each checked with the other one's old pin: their combination is checked by `main`'s run after the second
+merge and by the host itself before it switches. A Renovate run stops at its second merge
 (it starts again once after the first), so the morning's two passes merge up to four pull requests; the rest merge
 the next morning.
 
