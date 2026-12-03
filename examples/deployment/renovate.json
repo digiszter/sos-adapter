@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "The institution's release pins (README.md, \"Updates\"): the adapter hosts (hosts/*.yaml), every released sos-adapter and adapter version with the sha256 of its package, and the School OS layer's modules (school-os/layer.json, layer.lock), every released module version with its pin made again by School OS' layer.php for that module only; both read from GitHub's release API (private repositories too). No automerge for them: the merge is the approval. The layer's part is School OS' template (deploy/native/renovate.json) and needs the School OS checkout .github/workflows/renovate.yml mounts.",
+    "The institution's release pins (README.md, \"Updates\"): the adapter hosts (hosts/*.yaml), every released sos-adapter and adapter version with the sha256 of its package, and the School OS layer's modules (school-os/layer.json, layer.lock), every released module version with its pin made again by School OS' layer.php for that module only; both read from GitHub's release API (private repositories too). Each merges itself once its check (.github/workflows/check.yml) is green, Renovate's own merge with the app's token (no GitHub auto-merge: a private repository on the Free plan has no required checks); a red or missing check keeps it open. The layer's part is School OS' template (deploy/native/renovate.json) and needs the School OS checkout .github/workflows/renovate.yml mounts.",
     "The rollout stage (README.md, \"Rollout stages\"): the first stage gets the own packages as soon as they are released; a later stage extends the first stage's rollout.json and gets only what the first stage approved there. Third-party updates (the workflows' actions) wait 14 days."
   ],
   "extends": [
@@ -64,28 +64,33 @@
       "enabled": false
     },
     {
-      "description": "One pull request per released package and host: every host is updated on its own.",
+      "description": "One pull request per released package and host: every host is updated on its own. It merges itself once the check is green; rebased only on a conflict (a merge on another host does not change this host's check).",
       "matchFileNames": [
         "hosts/**"
       ],
       "additionalBranchPrefix": "{{replace '^hosts/|\\.yaml$' '' packageFile}}-",
       "commitMessageSuffix": "on {{replace '^hosts/|\\.yaml$' '' packageFile}}",
-      "automerge": false,
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "rebaseWhen": "conflicted",
       "prBodyNotes": [
-        "This merge is the approval. A host with `updates: mode: automatic` in its file applies it by itself in its update window (`sudo sos-adapter auto status` there). On a host with manual updates: `git -C <clone> pull`, then `sos-adapter <instance> update plan` (or `sos-adapter self update plan`), read the release notes, then `update apply`."
+        "Merges itself once the check is green (the hosts' check: this pin with its own pinned CLI). A host with `updates: mode: automatic` in its file applies it by itself in its update window (`sudo sos-adapter auto status` there). On a host with manual updates: `git -C <clone> pull`, then `sos-adapter <instance> update plan` (or `sos-adapter self update plan`), read the release notes, then `update apply`."
       ]
     },
     {
-      "description": "One pull request per released module version: its version and its pin together, the lock by the core's layer.php for that module only (School OS' deploy/native/renovate.json). A branch per version, and its pull request only once the lock passed (the status renovate/artifacts, set either way): a lock that failed leaves a branch with a red status and no pull request, and a newer release gets a branch of its own, never an open pull request (README.md, \"Updates\").",
+      "description": "One pull request per released module version: its version and its pin together, the lock by the core's layer.php for that module only (School OS' deploy/native/renovate.json). A branch per version, and its pull request only once the lock passed (the status renovate/artifacts, set either way) and the check on the branch (check.yml on its push) is green; then it merges itself, in that run; rebased only on a conflict, the layer branches made on an older layer are made again by renovate.yml. Renovate's own statuses do not count as green (no internalChecksAsSuccess): a branch without a finished check gets no pull request and no merge. A lock that failed leaves a branch with a red status and no pull request, and a newer release gets a branch of its own, never an open pull request (README.md, \"Updates\").",
       "matchFileNames": [
         "school-os/layer.json"
       ],
       "rangeStrategy": "replace",
-      "automerge": false,
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "rebaseWhen": "conflicted",
       "additionalBranchPrefix": "school-os-",
       "branchTopic": "{{{depNameSanitized}}}-{{{newVersion}}}",
       "prCreation": "status-success",
-      "internalChecksAsSuccess": true,
       "statusCheckWhen": {
         "artifactError": "always"
       },
@@ -104,7 +109,7 @@
         "executionMode": "update"
       },
       "prBodyNotes": [
-        "This merge is the approval; it deploys nothing by itself. The deploy runs `layer.php fetch`, with its preflight, before it changes anything: a module this core does not fit, or a module's extraction merged in the wrong order, stops there with the running installation unchanged."
+        "Merges itself once the lock and the check are green; it deploys nothing by itself. The deploy runs `layer.php fetch`, with its preflight, before it changes anything: a module this core does not fit, or a module's extraction merged in the wrong order, stops there with the running installation unchanged."
       ]
     },
     {
