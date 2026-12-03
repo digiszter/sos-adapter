@@ -1,15 +1,16 @@
 # This repository's Renovate run (README.md, "Updates"), every morning and on demand, as the organisation's Renovate app
 # (variable RENOVATE_APP_ID, secret RENOVATE_APP_PRIVATE_KEY; Contents, Pull requests, Workflows, Issues and Commit
-# statuses read and write): a pull request per host and released package, and per released module version of the School
-# OS layer, by renovate.json; a layer's pull request only once its lock passed, so Renovate runs twice, a layer branch
-# made on an older layer or whose lock failed is made again, and a failed lock is a warning of the run. The layer's lock
-# is School OS' own layer.php: a shallow checkout of School OS main (the commit the server deploys), read with the
-# read-only app (variable SOS_READ_APP_ID, secret SOS_READ_APP_PRIVATE_KEY) and mounted read only at /opt/school-os; the
-# modules are read with the run's own token (Renovate rewrites the layer's GitHub URLs with it). Without the read-only
-# app the layer is skipped with a warning (renovate.json never enables it again), the hosts' pins are not. A pull
-# request deploys nothing: its merge is the approval. The organisation-wide Renovate run (deployment-szig's
-# renovate.yml) leaves this repository to this one by its topic renovate-own-run, set by whoever creates it, or by its
-# school-os/layer.json (README.md, "A new school").
+# statuses read and write, Checks read: Renovate merges only what it sees green): a pull request per host and released
+# package, and per released module version of the School OS layer, by renovate.json, each merged by Renovate once
+# check.yml is green; a layer's pull request only once its lock and its branch's check passed, so Renovate runs twice, a
+# layer branch made on an older layer or whose lock or check failed is made again, and a failed lock or check is a
+# warning of the run. The layer's lock is School OS' own layer.php: a shallow checkout of School OS main (the commit the
+# server deploys), read with the read-only app (variable SOS_READ_APP_ID, secret SOS_READ_APP_PRIVATE_KEY) and mounted
+# read only at /opt/school-os; the modules are read with the run's own token (Renovate rewrites the layer's GitHub URLs
+# with it). Without the read-only app the layer is skipped with a warning (renovate.json never enables it again), the
+# hosts' pins are not. A merge deploys nothing by itself: the hosts and the server's deploy apply it. The
+# organisation-wide Renovate run (deployment-szig's renovate.yml) leaves this repository to this one by its topic
+# renovate-own-run, set by whoever creates it, or by its school-os/layer.json (README.md, "A new school").
 name: renovate
 
 on:
@@ -82,9 +83,9 @@ jobs:
               # Before Renovate, every layer branch that Renovate should make again on the default branch with a new
               # lock rather than keep or rebase (a rebase whose lock failed keeps the old one): one whose lock was made
               # on another layer than the default branch's now (another layer pull request merged first), and one
-              # whose lock failed (tried again every run; with a pull request only after a person's rebase). Its open
-              # pull request is closed, the title changed first, so Renovate does not take it for one a person closed;
-              # then the branch is removed.
+              # whose lock or check failed (tried again every run; with a pull request only after a person's rebase).
+              # Its open pull request is closed, the title changed first, so Renovate does not take it for one a person
+              # closed; then the branch is removed.
               default=$(gh api "repos/$REPOSITORY" --jq .default_branch)
               for branch in $(gh api --paginate "repos/$REPOSITORY/branches?per_page=100" \
                       --jq '.[].name | select(startswith("renovate/school-os-"))'); do
@@ -92,15 +93,21 @@ jobs:
                       --jq '[.files[]?.filename | select(startswith("school-os/"))] | length')
                   state=$(gh api "repos/$REPOSITORY/commits/$branch/status" \
                       --jq '[.statuses[] | select(.context == "renovate/artifacts") | .state][0] // ""')
+                  failed=$(gh api "repos/$REPOSITORY/commits/$branch/check-runs?per_page=100" \
+                      --jq '[.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | length' \
+                      2> /dev/null) || failed=0
                   pr=$(gh api "repos/$REPOSITORY/pulls?state=open&head=${REPOSITORY%%/*}:$branch" \
                       --jq '.[0] // empty | "\(.number)\t\(.title)"')
-                  if [ "$changed" = 0 ] && [ "$state" != failure ]; then
+                  if [ "$changed" = 0 ] && [ "$state" != failure ] && [ "$failed" = 0 ]; then
                       continue
                   fi
+                  why="its lock is not the one of $default's layer now, or its lock or check failed"
                   if [ -n "$pr" ]; then
                       gh api -X PATCH "repos/$REPOSITORY/pulls/${pr%%$'\t'*}" -f title="${pr#*$'\t'} - outdated" \
                           -f state=closed > /dev/null
-                      echo "::notice::$branch: its lock is not the one of $default's layer now: pull request #${pr%%$'\t'*} closed, made again"
+                      echo "::notice::$branch: $why: pull request #${pr%%$'\t'*} closed, made again"
+                  else
+                      echo "::notice::$branch: $why: made again"
                   fi
                   gh api -X DELETE "repos/$REPOSITORY/git/refs/heads/$branch"
               done
@@ -117,16 +124,25 @@ jobs:
                   -e RENOVATE_CONFIG='{"packageRules": [{"matchFileNames": ["school-os/layer.json"], "enabled": false}]}' "$image"
           fi
           # a layer branch whose lock failed (the core does not take that release): no pull request; an open one with
-          # the old lock (a person's rebase of it) is named too, so that a person looks
+          # the old lock (a person's rebase of it) is named too, so that a person looks. A branch whose check failed
+          # (the core refuses the layer at check or fetch) gets no pull request either, and one whose check runs the
+          # app cannot read never gets one: Renovate sees no check, so nothing green
           for branch in $(gh api --paginate "repos/$REPOSITORY/branches?per_page=100" \
                   --jq '.[].name | select(startswith("renovate/school-os-"))'); do
               state=$(gh api "repos/$REPOSITORY/commits/$branch/status" \
                   --jq '[.statuses[] | select(.context == "renovate/artifacts") | .state][0] // ""')
-              [ "$state" = failure ] || continue
               pr=$(gh api "repos/$REPOSITORY/pulls?state=open&head=${REPOSITORY%%/*}:$branch" --jq '.[0].html_url // ""')
-              if [ -n "$pr" ]; then
-                  echo "::warning::$branch: the School OS layer's lock failed, and its pull request has the old lock: $pr"
-              else
-                  echo "::warning::$branch: the School OS layer's lock failed (the core does not take this release): no pull request"
+              if [ "$state" = failure ]; then
+                  if [ -n "$pr" ]; then
+                      echo "::warning::$branch: the School OS layer's lock failed, and its pull request has the old lock: $pr"
+                  else
+                      echo "::warning::$branch: the School OS layer's lock failed (the core does not take this release): no pull request"
+                  fi
+              elif ! failed=$(gh api "repos/$REPOSITORY/commits/$branch/check-runs?per_page=100" \
+                      --jq '[.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | length' \
+                      2> /dev/null); then
+                  echo "::warning::$branch: the Renovate app cannot read its check runs (the app's Checks permission): no pull request, no merge"
+              elif [ "$failed" != 0 ]; then
+                  echo "::warning::$branch: its check failed (check.yml: the core refuses the layer): ${pr:-no pull request}"
               fi
           done

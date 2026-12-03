@@ -1,6 +1,8 @@
 # The deployment repository's check on every pull request and on main (README.md, "The check"): what a merge would
 # deploy, before the merge, so that a wrong pin or a layer the core refuses is red here and not found on a host or on
-# the server. Two jobs, each only when its files change:
+# the server. Renovate merges its pull requests by themselves once this is green (renovate.json); a School OS layer
+# branch (renovate/school-os-*) is checked on its push already, since its pull request opens only once this check and
+# its lock are green and merges in the same run. Two jobs, each only when its files change:
 #   hosts  bin/check-hosts: every hosts/<host>.yaml with its own pinned sos-adapter release (verified against trust/)
 #          and that CLI's read-only commands: the manifest, the CLI's release, every instance's release and package.
 #   layer  School OS' own deploy/native/layer.php on School OS main (the commit the server deploys next): `check` (the
@@ -15,7 +17,7 @@ name: check
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'renovate/school-os-*']
   workflow_dispatch:
 
 permissions:
@@ -42,7 +44,13 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          REF: ${{ github.ref_name }}
+          DEFAULT: ${{ github.event.repository.default_branch }}
         run: |
+          # a layer branch: what it changes against the default branch (a new branch's push has no before)
+          if [ "$EVENT" = push ] && [ "$REF" != "$DEFAULT" ]; then
+              BASE=$(git merge-base "origin/$DEFAULT" HEAD || true)
+          fi
           # every check on a manual run, on a new branch and when a workflow (an action's pin) or the checker changes
           if [ "$EVENT" = workflow_dispatch ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
               changed='.github/workflows/check.yml'
