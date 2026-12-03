@@ -131,8 +131,8 @@ adapter package can never write to the CLI's directory.
 
 ## Automatic updates
 
-The merge of the deployment repository's pull request is the approval; the host applies it by itself, still pull-based
-and without a daemon. The host's manifest decides:
+A merged pull request of the deployment repository (Renovate merges its own once the check is green) is what the host
+applies by itself, still pull-based and without a daemon. The host's manifest decides:
 
 ```yaml
 updates:
@@ -208,8 +208,9 @@ instances:
     digest: sha256:<sha256 of the package>
 ```
 
-Renovate updates version and digest together (`examples/deployment/renovate.json`); no automerge. The merge deploys
-nothing on a manual host; an automatic host applies it in its next window. Every pull request is checked first
+Renovate updates version and digest together (`examples/deployment/renovate.json`) and merges the pull request itself
+once its check is green. The merge deploys nothing on a manual host; an automatic host applies it in its next window.
+Every pull request is checked first
 (`examples/deployment/bin/check-hosts`, the template's `check.yml`): each host file with its own pinned CLI release,
 verified against the repository's copies of the trust anchors, and that CLI's `manifest validate`, `self update plan`
 and `<instance> update plan` on a scratch root, so a wrong pin is red before the merge. The template

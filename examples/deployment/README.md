@@ -2,7 +2,8 @@
 
 The template every school's deployment repository is made from: what the school runs, pinned, in one private
 repository of its own. A release of a component changes nothing here by itself; Renovate proposes it, the check tests
-the proposal, and the merge is the school's approval. The school decides alone which versions it runs.
+the proposal, and Renovate merges it once the check is green. What reaches a school is decided by its rollout stage: the
+first stage gets every release, a later one only what the first stage approved (below).
 
 ```text
 hosts/<host>.yaml         an adapter host: the sos-adapter CLI and the adapters it runs, each a release pin
@@ -32,6 +33,11 @@ rollout.json              the first rollout stage's approvals (below)
 5. Settings (Settings → Secrets and variables → Actions, repository level: a private repository on the Free plan does
    not get the organisation's): `RENOVATE_APP_ID` and `RENOVATE_APP_PRIVATE_KEY` (the organisation's Renovate app,
    installed on this repository), `SOS_READ_APP_ID` and `SOS_READ_APP_PRIVATE_KEY` (the read-only app, for School OS).
+   The Renovate app needs, besides Contents, Pull requests, Workflows, Issues and Commit statuses (read and write),
+   **Checks: read**: Renovate merges a pull request only once it sees the check green, and without that permission it
+   sees no check at all, so nothing merges and no layer pull request opens (the run warns). The repository's "Allow
+   auto-merge" and required checks are not used (a private repository on the Free plan has no required checks):
+   Renovate itself merges, with the app's token.
 6. The topic `renovate-own-run` (the repository's About → Topics, or `gh repo edit OWNER/REPOSITORY --add-topic
    renovate-own-run`), always: it leaves this repository out of the organisation-wide Renovate run (deployment-szig's
    `.github/workflows/renovate.yml`), so this repository's only run is its own (`renovate.yml`). That run leaves out,
@@ -46,8 +52,9 @@ rollout.json              the first rollout stage's approvals (below)
 
 ## The check
 
-`check.yml` runs on every pull request and on `main`, each job only when its files change; a job that cannot run (a
-missing variable or token) is red, never green.
+`check.yml` runs on every pull request, on `main` and on every push to a School OS layer branch
+(`renovate/school-os-*`, below), each job only when its files change; a job that cannot run (a missing variable or
+token) is red, never green.
 
 - **hosts** (`hosts/`, `trust/`): `bin/check-hosts` takes every host file as its host will: the file's pinned
   sos-adapter release is downloaded and verified (the signature of `SHA256SUMS` against `trust/`, the pinned digest),
@@ -68,23 +75,29 @@ missing variable or token) is red, never green.
 Locally, in the repository's root: `bin/check-hosts` (a private release: `GH_TOKEN=<read token>`), and for the
 layer `php <School OS checkout>/deploy/native/layer.php check --layer school-os`.
 
-A private repository on the Free plan has no required checks: the check is the reviewer's signal; the hosts' own checks
-and the deploy's `fetch` remain the gates.
+A private repository on the Free plan has no required checks: the check is Renovate's signal to merge (below), and a
+person's own merge is not held back by it; the hosts' own checks and the deploy's `fetch` remain the last gates.
 
 ## Updates
 
-`renovate.yml` runs Renovate on this repository every morning (`renovate.json`):
+`renovate.yml` runs Renovate on this repository every morning (`renovate.json`). Every own package's pull request
+merges itself once its check is green: Renovate's own merge, on one of its runs (no person, no GitHub auto-merge). A red
+check, or no finished check, keeps it open; Renovate's own statuses never count as the check.
 
 - a host's pin: one pull request per host and released package, version and digest together; a changed digest under
-  the same version is never proposed (tampering);
+  the same version is never proposed (tampering). It opens in the morning's run, its check runs on the pull request,
+  and the first run that sees it green merges it: the same morning's second pass if the check is done by then,
+  otherwise the next morning;
 - a layer module: one pull request per released module version (branch `renovate/school-os-<module>-<version>`), its
   exact version in `layer.json` and its pin in `layer.lock` made again by School OS' `layer.php lock --update
-  <module>:<version>`, so no other module moves (School OS' `deploy/native/renovate.json`). The pull request opens
-  only once that lock passed (the branch's status `renovate/artifacts` green), in the run's second pass, so on the same
-  morning: Renovate's runs never leave a layer pull request with an old lock (a person's use of its rebase box could,
-  until the next morning's run closes it, below).
-  - A release the core does not fit fails its lock: no pull request, a warning in the run (`<branch>: the School OS
-    layer's lock failed`); the lock is tried again every morning, and the pull request opens on the morning it passes.
+  <module>:<version>`, so no other module moves (School OS' `deploy/native/renovate.json`). The branch is checked on
+  its push (`check.yml`); the pull request opens only once that lock passed (the branch's status `renovate/artifacts`
+  green) and that check is green, and merges in the same run: in the morning's second pass if the check is done by
+  then, otherwise the next morning. Renovate's runs never leave a layer pull request with an old lock (a person's use
+  of its rebase box could, until the next morning's run closes it, below).
+  - A release the core does not fit fails its lock, or the check (the core refuses the layer at `check` or `fetch`):
+    no pull request, a warning in the run (`<branch>: the School OS layer's lock failed`, `<branch>: its check
+    failed`); the branch is made again and tried every morning, and the pull request opens on the morning both pass.
     In the release's first two hours Renovate stops this repository's run instead (the hosts' pins wait for the next
     one).
   - Another layer pull request merged first: the next morning's run closes the other open layer pull requests
@@ -94,11 +107,16 @@ and the deploy's `fetch` remain the gates.
     even when the newer one's lock fails.
 - the workflows' actions: non-major updates merge themselves once the check passes; the runner image is raised by hand.
 
+A pull request is rebased only when it conflicts: a merge on another host does not change a host's check, and a layer
+branch made on an older layer is made again by the morning's run (above). A Renovate run stops at its second merge
+(it starts again once after the first), so the morning's two passes merge up to four pull requests; the rest merge
+the next morning.
+
 The own packages (`digiszter/*`, `school-os/*`: sos-adapter, the adapters, the modules) are proposed without a wait:
 in the first stage as soon as they are released, in a later stage as soon as the first stage approved them (below);
-third-party ones wait 14 days. No pin or module merges by
-itself: the merge is the approval. A host with `updates: mode: automatic` applies a merged pin in its window, a manual
-one when its operator runs `sos-adapter … update apply`; the layer moves with the server's next deploy.
+third-party ones wait 14 days. A merge deploys nothing by itself: a host with `updates: mode: automatic` applies a
+merged pin in its window, a manual one when its operator runs `sos-adapter … update apply`; the layer moves with the
+server's next deploy.
 
 ## Rollout stages
 
@@ -106,13 +124,15 @@ With several schools a release reaches one designated school first, the others o
 stage gets nothing of the own packages that the first stage has not approved.
 
 - **The first stage** is the one school whose `renovate.json` does not extend another school's `rollout.json` (the
-  template as it is): it gets every own release as soon as it is released. Its `rollout.json` holds its approvals, one
-  rule per own package: the highest version that is right here (`"allowedVersions": "<=1.0.3"`), after a rule that
-  turns every own package off. A package it does not list is not approved.
+  template as it is): it gets every own release as soon as it is released, merged once its check is green. Its
+  `rollout.json` holds its approvals, one rule per own package: the highest version that is right here
+  (`"allowedVersions": "<=1.0.3"`), after a rule that turns every own package off. A package it does not list is not
+  approved.
 - **A later stage** extends the first stage's approvals: `extends` in its `renovate.json` gets
   `"local>OWNER/FIRST-STAGE-REPOSITORY:rollout"` (the Renovate app reads it), and its own `rollout.json` is removed.
   Renovate proposes to it an own package's release only up to the first stage's approval, and nothing of a package the
-  first stage has not approved; a raised approval is proposed on Renovate's next run.
+  first stage has not approved; a raised approval is proposed on Renovate's next run and merges itself once its check
+  is green, as in the first stage.
 - **Right** in the first stage means: the release's pull request merged and the check green; on its adapter hosts the
   update applied (`sudo sos-adapter auto status`: the last run ok; `sos-adapter list`: installed equals pinned, no
   rollback) and running as long as the school agreed (a day of use, a school week); for a layer module the server's
@@ -125,5 +145,5 @@ stage gets nothing of the own packages that the first stage has not approved.
   rollback already covers a failed switch on the host).
 
 The hosts do not report to GitHub (they pull), so the approval is a person's merge, not a machine's: the first stage's
-operator reads the signal on the hosts and the server and records it here. A later stage's merge stays its own
-approval too.
+operator reads the signal on the hosts and the server and records it here. It is the one person's step of a release:
+the pins and modules merge themselves in every stage, and what a later stage may get is held by this approval alone.
