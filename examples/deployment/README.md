@@ -81,7 +81,8 @@ and the deploy's `fetch` remain the gates.
   exact version in `layer.json` and its pin in `layer.lock` made again by School OS' `layer.php lock --update
   <module>:<version>`, so no other module moves (School OS' `deploy/native/renovate.json`). The pull request opens
   only once that lock passed (the branch's status `renovate/artifacts` green), in the run's second pass, so on the same
-  morning: a layer pull request never has an old lock.
+  morning: Renovate's runs never leave a layer pull request with an old lock (a person's use of its rebase box could,
+  until the next morning's run closes it, below).
   - A release the core does not fit fails its lock: no pull request, a warning in the run (`<branch>: the School OS
     layer's lock failed`); the lock is tried again every morning, and the pull request opens on the morning it passes.
     In the release's first two hours Renovate stops this repository's run instead (the hosts' pins wait for the next
