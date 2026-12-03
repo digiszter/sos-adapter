@@ -9,8 +9,8 @@
 # read only at /opt/school-os; the modules are read with the run's own token (Renovate rewrites the layer's GitHub URLs
 # with it). Without the read-only app the layer is skipped with a warning (renovate.json never enables it again), the
 # hosts' pins are not. A merge deploys nothing by itself: the hosts and the server's deploy apply it. The
-# organisation-wide Renovate run (deployment-szig's renovate.yml) leaves this repository to this one by its topic
-# renovate-own-run, set by whoever creates it, or by its school-os/layer.json (README.md, "A new school").
+# organisation-wide Renovate run leaves this repository to this one by its topic renovate-own-run, set by whoever
+# creates it, or by its school-os/layer.json (README.md, "A new school").
 name: renovate
 
 on:

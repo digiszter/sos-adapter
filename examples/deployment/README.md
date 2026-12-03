@@ -35,13 +35,13 @@ rollout.json              the first rollout stage's approvals (below)
    installed on this repository), `SOS_READ_APP_ID` and `SOS_READ_APP_PRIVATE_KEY` (the read-only app, for School OS).
    The Renovate app needs, besides Contents, Pull requests, Workflows, Issues and Commit statuses (read and write),
    **Checks: read** (a permission of the app itself, set once by its owner in the app's settings and accepted on the
-   organisation's installation, not a repository setting): Renovate merges a pull request only once it sees the check green, and without that permission it
-   sees no check at all, so nothing merges and no layer pull request opens (the run warns). The repository's "Allow
+   organisation's installation, not a repository setting): Renovate merges a pull request only once it sees the check
+   green, and without that permission it sees no check at all, so nothing merges and no layer pull request opens (the run warns). The repository's "Allow
    auto-merge" and required checks are not used (a private repository on the Free plan has no required checks):
    Renovate itself merges, with the app's token.
 6. The topic `renovate-own-run` (the repository's About → Topics, or `gh repo edit OWNER/REPOSITORY --add-topic
-   renovate-own-run`), always: it leaves this repository out of the organisation-wide Renovate run (deployment-szig's
-   `.github/workflows/renovate.yml`), so this repository's only run is its own (`renovate.yml`). That run leaves out,
+   renovate-own-run`), always: it leaves this repository out of the organisation-wide Renovate run, so this
+   repository's only run is its own (`renovate.yml`). That run leaves out,
    by name, every repository with this topic and every repository with `school-os/layer.json` on its default branch;
    the topic is a repository setting, which this directory cannot carry, and a school without a layer (step 4) has no
    `layer.json`. Without either, the organisation's run would update this repository too, next to its own run and by
