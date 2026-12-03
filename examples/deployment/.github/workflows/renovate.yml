@@ -94,7 +94,7 @@ jobs:
                   state=$(gh api "repos/$REPOSITORY/commits/$branch/status" \
                       --jq '[.statuses[] | select(.context == "renovate/artifacts") | .state][0] // ""')
                   failed=$(gh api "repos/$REPOSITORY/commits/$branch/check-runs?per_page=100" \
-                      --jq '[.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | length' \
+                      --jq '[.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")] | length' \
                       2> /dev/null) || failed=0
                   pr=$(gh api "repos/$REPOSITORY/pulls?state=open&head=${REPOSITORY%%/*}:$branch" \
                       --jq '.[0] // empty | "\(.number)\t\(.title)"')
@@ -139,10 +139,10 @@ jobs:
                       echo "::warning::$branch: the School OS layer's lock failed (the core does not take this release): no pull request"
                   fi
               elif ! failed=$(gh api "repos/$REPOSITORY/commits/$branch/check-runs?per_page=100" \
-                      --jq '[.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out")] | length' \
+                      --jq '[.check_runs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled")] | length' \
                       2> /dev/null); then
                   echo "::warning::$branch: the Renovate app cannot read its check runs (the app's Checks permission): no pull request, no merge"
               elif [ "$failed" != 0 ]; then
-                  echo "::warning::$branch: its check failed (check.yml: the core refuses the layer): ${pr:-no pull request}"
+                  echo "::warning::$branch: its check failed or was cancelled (check.yml: the core refuses the layer?): ${pr:-no pull request}"
               fi
           done
