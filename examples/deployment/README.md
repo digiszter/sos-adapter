@@ -81,13 +81,16 @@ and the deploy's `fetch` remain the gates.
   exact version in `layer.json` and its pin in `layer.lock` made again by School OS' `layer.php lock --update
   <module>:<version>`, so no other module moves (School OS' `deploy/native/renovate.json`). The pull request opens
   only once that lock passed (the branch's status `renovate/artifacts` green), in the run's second pass, so on the same
-  morning. A release the core does not fit fails its lock: no pull request, only the branch with the old lock and a red
-  `renovate/artifacts`, and a warning in the run (`<branch>: the School OS layer's lock failed`); in the release's
-  first two hours Renovate stops this repository's run instead (the hosts' pins wait for the next one). A newer
-  release gets a branch of its own and Renovate closes the earlier version's pull request ("autoclosed"), even when
-  the newer one's lock fails. One case remains: an open layer pull request that conflicts with `main` (another layer
-  pull request merged first) is rebased by Renovate, and when its lock fails then, the pull request keeps the old lock;
-  the run warns (`… its pull request has the old lock`) and the check is red: it is not merged as it is;
+  morning: a layer pull request never has an old lock.
+  - A release the core does not fit fails its lock: no pull request, a warning in the run (`<branch>: the School OS
+    layer's lock failed`); the lock is tried again every morning, and the pull request opens on the morning it passes.
+    In the release's first two hours Renovate stops this repository's run instead (the hosts' pins wait for the next
+    one).
+  - Another layer pull request merged first: the next morning's run closes the other open layer pull requests
+    (`… - outdated`) and proposes them again, each with a lock made on the layer as it is now (or, if that lock
+    fails, as above). Do not use a layer pull request's rebase box: the morning's run does that.
+  - A newer release gets a branch of its own, and Renovate closes the earlier version's pull request ("autoclosed"),
+    even when the newer one's lock fails.
 - the workflows' actions: non-major updates merge themselves once the check passes; the runner image is raised by hand.
 
 The own packages (`digiszter/*`, `school-os/*`: sos-adapter, the adapters, the modules) are proposed without a wait:
