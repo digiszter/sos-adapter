@@ -76,13 +76,19 @@
       ]
     },
     {
-      "description": "One pull request per released module: its version and its pin together, the lock by the core's layer.php for that module only (School OS' deploy/native/renovate.json).",
+      "description": "One pull request per released module version: its version and its pin together, the lock by the core's layer.php for that module only (School OS' deploy/native/renovate.json). A branch per version, and its pull request only once the lock passed (the status renovate/artifacts, set either way): a lock that failed leaves a branch with a red status and no pull request, and a newer release gets a branch of its own, never an open pull request (README.md, \"Updates\").",
       "matchFileNames": [
         "school-os/layer.json"
       ],
       "rangeStrategy": "replace",
       "automerge": false,
       "additionalBranchPrefix": "school-os-",
+      "branchTopic": "{{{depNameSanitized}}}-{{{newVersion}}}",
+      "prCreation": "status-success",
+      "internalChecksAsSuccess": true,
+      "statusCheckWhen": {
+        "artifactError": "always"
+      },
       "commitMessageSuffix": "in the School OS layer",
       "postUpgradeTasks": {
         "commands": [

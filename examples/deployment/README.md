@@ -77,11 +77,17 @@ and the deploy's `fetch` remain the gates.
 
 - a host's pin: one pull request per host and released package, version and digest together; a changed digest under
   the same version is never proposed (tampering);
-- a layer module: one pull request per released module, its exact version in `layer.json` and its pin in `layer.lock`
-  made again by School OS' `layer.php lock --update <module>:<version>`, so no other module moves (School OS'
-  `deploy/native/renovate.json`); a release the core does not fit fails its lock there: in its first two hours
-  Renovate stops this repository's run (the hosts' pins wait for the next one), later it proposes the release with
-  the old lock and the failure noted on the pull request, and the check is red;
+- a layer module: one pull request per released module version (branch `renovate/school-os-<module>-<version>`), its
+  exact version in `layer.json` and its pin in `layer.lock` made again by School OS' `layer.php lock --update
+  <module>:<version>`, so no other module moves (School OS' `deploy/native/renovate.json`). The pull request opens
+  only once that lock passed (the branch's status `renovate/artifacts` green), in the run's second pass, so on the same
+  morning. A release the core does not fit fails its lock: no pull request, only the branch with the old lock and a red
+  `renovate/artifacts`, and a warning in the run (`<branch>: the School OS layer's lock failed`); in the release's
+  first two hours Renovate stops this repository's run instead (the hosts' pins wait for the next one). A newer
+  release gets a branch of its own and Renovate closes the earlier version's pull request ("autoclosed"), even when
+  the newer one's lock fails. One case remains: an open layer pull request that conflicts with `main` (another layer
+  pull request merged first) is rebased by Renovate, and when its lock fails then, the pull request keeps the old lock;
+  the run warns (`… its pull request has the old lock`) and the check is red: it is not merged as it is;
 - the workflows' actions: non-major updates merge themselves once the check passes; the runner image is raised by hand.
 
 The own packages (`digiszter/*`, `school-os/*`: sos-adapter, the adapters, the modules) are proposed without a wait:

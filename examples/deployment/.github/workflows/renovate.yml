@@ -1,13 +1,14 @@
 # This repository's Renovate run (README.md, "Updates"), every morning and on demand, as the organisation's Renovate app
 # (variable RENOVATE_APP_ID, secret RENOVATE_APP_PRIVATE_KEY; Contents, Pull requests, Workflows, Issues and Commit
-# statuses read and write): a pull request per host and released package, and per released module of the School OS
-# layer, by renovate.json. The layer's lock is School OS' own layer.php: a shallow checkout of School OS main (the commit
-# the server deploys), read with the read-only app (variable SOS_READ_APP_ID, secret SOS_READ_APP_PRIVATE_KEY) and
-# mounted read only at /opt/school-os; the modules are read with the run's own token (Renovate rewrites the layer's
-# GitHub URLs with it). Without the read-only app the layer is skipped with a warning (renovate.json never enables it
-# again), the hosts' pins are not. A pull request deploys nothing: its merge is the approval. The organisation-wide
-# Renovate run (deployment-szig's renovate.yml) leaves this repository to this one by its topic renovate-own-run, set
-# by whoever creates it, or by its school-os/layer.json (README.md, "A new school").
+# statuses read and write): a pull request per host and released package, and per released module version of the
+# School OS layer, by renovate.json; a layer's pull request only once its lock passed, so Renovate runs twice, and a
+# layer branch whose lock failed is a warning of the run. The layer's lock is School OS' own layer.php: a shallow
+# checkout of School OS main (the commit the server deploys), read with the read-only app (variable SOS_READ_APP_ID,
+# secret SOS_READ_APP_PRIVATE_KEY) and mounted read only at /opt/school-os; the modules are read with the run's own
+# token (Renovate rewrites the layer's GitHub URLs with it). Without the read-only app the layer is skipped with a
+# warning (renovate.json never enables it again), the hosts' pins are not. A pull request deploys nothing: its merge is
+# the approval. The organisation-wide Renovate run (deployment-szig's renovate.yml) leaves this repository to this one
+# by its topic renovate-own-run, set by whoever creates it, or by its school-os/layer.json (README.md, "A new school").
 name: renovate
 
 on:
@@ -76,11 +77,30 @@ jobs:
               # the core's git calls read no global git configuration: the checkout belongs to the image's user
               sudo chown -R "$(docker run --rm --entrypoint id "$image" -u)" "$RUNNER_TEMP/school-os"
               allowed='["^php /opt/school-os/deploy/native/layer\\.php lock --layer school-os --update [a-z0-9_.-]+/[a-z0-9_.-]+:[0-9]+\\.[0-9]+\\.[0-9]+$"]'
-              docker run --rm "${common[@]}" -v "$RUNNER_TEMP/school-os:/opt/school-os:ro" \
-                  -e RENOVATE_BINARY_SOURCE=global -e RENOVATE_ALLOWED_COMMANDS="$allowed" \
-                  "$image" bash -ec 'install-tool php 8.3.37 > /dev/null && install-tool composer 2.11.3 > /dev/null && exec renovate'
+              # twice: a layer branch gets its pull request only once its lock passed (renovate.json), which Renovate
+              # reads on the run after the one that pushed the branch; the second pass is that run
+              for pass in 1 2; do
+                  docker run --rm "${common[@]}" -v "$RUNNER_TEMP/school-os:/opt/school-os:ro" \
+                      -e RENOVATE_BINARY_SOURCE=global -e RENOVATE_ALLOWED_COMMANDS="$allowed" \
+                      "$image" bash -ec 'install-tool php 8.3.37 > /dev/null && install-tool composer 2.11.3 > /dev/null && exec renovate'
+              done
           else
               echo "::warning::no School OS checkout (SOS_READ_APP_ID unset, or the read-only app failed): the School OS layer is skipped"
               docker run --rm "${common[@]}" \
                   -e RENOVATE_CONFIG='{"packageRules": [{"matchFileNames": ["school-os/layer.json"], "enabled": false}]}' "$image"
           fi
+          # a layer branch whose lock failed (the core does not take that release): no pull request, or an open one
+          # that a rebase left with the old lock; either way a person has to look
+          export GH_TOKEN="$RENOVATE_TOKEN"
+          for branch in $(gh api --paginate "repos/$REPOSITORY/branches?per_page=100" \
+                  --jq '.[].name | select(startswith("renovate/school-os-"))'); do
+              state=$(gh api "repos/$REPOSITORY/commits/$branch/status" \
+                  --jq '[.statuses[] | select(.context == "renovate/artifacts") | .state][0] // ""')
+              [ "$state" = failure ] || continue
+              pr=$(gh api "repos/$REPOSITORY/pulls?state=open&head=${REPOSITORY%%/*}:$branch" --jq '.[0].html_url // ""')
+              if [ -n "$pr" ]; then
+                  echo "::warning::$branch: the School OS layer's lock failed, and its pull request has the old lock: $pr"
+              else
+                  echo "::warning::$branch: the School OS layer's lock failed (the core does not take this release): no pull request"
+              fi
+          done
