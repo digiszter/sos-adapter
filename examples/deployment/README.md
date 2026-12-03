@@ -32,8 +32,16 @@ rollout.json              the first rollout stage's approvals (below)
 5. Settings (Settings → Secrets and variables → Actions, repository level: a private repository on the Free plan does
    not get the organisation's): `RENOVATE_APP_ID` and `RENOVATE_APP_PRIVATE_KEY` (the organisation's Renovate app,
    installed on this repository), `SOS_READ_APP_ID` and `SOS_READ_APP_PRIVATE_KEY` (the read-only app, for School OS).
-   The organisation-wide Renovate run excludes this repository (its own run is `renovate.yml`).
-6. The rollout stage (below): the first stage keeps `rollout.json` and its approvals; a later stage removes its own
+6. The topic `renovate-own-run` (the repository's About → Topics, or `gh repo edit OWNER/REPOSITORY --add-topic
+   renovate-own-run`), always: it leaves this repository out of the organisation-wide Renovate run (deployment-szig's
+   `.github/workflows/renovate.yml`), so this repository's only run is its own (`renovate.yml`). That run leaves out,
+   by name, every repository with this topic and every repository with `school-os/layer.json` on its default branch;
+   the topic is a repository setting, which this directory cannot carry, and a school without a layer (step 4) has no
+   `layer.json`. Without either, the organisation's run would update this repository too, next to its own run and by
+   its own rules: a host's pins grouped into one pull request (`renovate/<host>-dev-deps`), not one per package. It
+   has no School OS checkout either, so a layer's pull request from it would come without its lock: that is why a
+   repository with a layer is left out even without the topic (that run reads the default branch only).
+7. The rollout stage (below): the first stage keeps `rollout.json` and its approvals; a later stage removes its own
    and extends the first stage's (`"local>OWNER/FIRST-STAGE-REPOSITORY:rollout"`).
 
 ## The check
@@ -71,7 +79,9 @@ and the deploy's `fetch` remain the gates.
   the same version is never proposed (tampering);
 - a layer module: one pull request per released module, its exact version in `layer.json` and its pin in `layer.lock`
   made again by School OS' `layer.php lock --update <module>:<version>`, so no other module moves (School OS'
-  `deploy/native/renovate.json`); a release the core does not fit fails its lock there, and the check is red;
+  `deploy/native/renovate.json`); a release the core does not fit fails its lock there: in its first two hours
+  Renovate stops this repository's run (the hosts' pins wait for the next one), later it proposes the release with
+  the old lock and the failure noted on the pull request, and the check is red;
 - the workflows' actions: non-major updates merge themselves once the check passes; the runner image is raised by hand.
 
 The own packages (`digiszter/*`, `school-os/*`: sos-adapter, the adapters, the modules) are proposed without a wait:

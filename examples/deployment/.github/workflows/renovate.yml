@@ -4,9 +4,10 @@
 # layer, by renovate.json. The layer's lock is School OS' own layer.php: a shallow checkout of School OS main (the commit
 # the server deploys), read with the read-only app (variable SOS_READ_APP_ID, secret SOS_READ_APP_PRIVATE_KEY) and
 # mounted read only at /opt/school-os; the modules are read with the run's own token (Renovate rewrites the layer's
-# GitHub URLs with it). Without the read-only app the layer is skipped with a warning, the hosts' pins are not. A
-# pull request deploys nothing: its merge is the approval. An organisation-wide Renovate run leaves this repository to
-# this one (its autodiscover filter excludes it).
+# GitHub URLs with it). Without the read-only app the layer is skipped with a warning (renovate.json never enables it
+# again), the hosts' pins are not. A pull request deploys nothing: its merge is the approval. The organisation-wide
+# Renovate run (deployment-szig's renovate.yml) leaves this repository to this one by its topic renovate-own-run, set
+# by whoever creates it, or by its school-os/layer.json (README.md, "A new school").
 name: renovate
 
 on:
