@@ -1,4 +1,4 @@
 # CI only (the current-Python job): the strict YAML subset and the built-in schema validator are checked against these.
 # The CLI itself uses the standard library only.
-PyYAML==6.0.3
+PyYAML==6.0.4
 jsonschema==4.26.0
