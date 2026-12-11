@@ -4,9 +4,9 @@
 # Unchanged: no release, and the last release is verified once more. Changed: the next version from the Conventional
 # Commits that changed them, the package built with that version (tools/dist.py), SHA256SUMS signed with the release
 # key (an SSH signature, namespace "file", principal release@sos-adapter: allowed_signers), a draft release with the
-# three assets, then the release itself, which creates the tag vX.Y.Z on that commit, then the published release
-# verified. Runs wait for each other; a run that stopped leaves at most a draft, which the next run replaces; a
-# published version is never replaced. The CI's tests do not run again here.
+# three assets, then the release itself, which creates the tag X.Y.Z (no v; the releases up to 0.2.2 keep vX.Y.Z) on
+# that commit, then the published release verified. Runs wait for each other; a run that stopped leaves at most a
+# draft, which the next run replaces; a published version is never replaced. The CI's tests do not run again here.
 name: release
 
 on:

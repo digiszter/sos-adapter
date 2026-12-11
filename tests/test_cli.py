@@ -61,6 +61,14 @@ class Bootstrap(HostCase):
         self.sos("self", "rollback", expect=0)
         self.assertEqual(self.sos("--version", expect=0).stdout.strip(), "sos-adapter 0.1.0")
 
+    def test_self_update_to_a_release_tagged_as_the_earlier_ones_with_v(self):
+        self.bootstrap()
+        self.pins["cli"] = self.cli("0.1.3", v_tag=True)
+        self.deployment()
+        self.assertIn("0.1.0 -> 0.1.3", self.unchanged(lambda: self.sos("self", "update", "plan", expect=0)).stdout)
+        self.sos("self", "update", "apply", expect=0)
+        self.assertEqual(self.sos("--version", expect=0).stdout.strip(), "sos-adapter 0.1.3")
+
     def test_self_update_refuses_a_digest_that_is_not_the_release(self):
         self.bootstrap()
         bad = dict(self.cli("0.1.1"), digest=self.cli("0.1.0")["digest"])
@@ -340,6 +348,23 @@ class Lifecycle(HostCase):
         self.pin(release)
         self.fill_env()
         self.sos(self.INSTANCE, "install", "--from", release["dir"], expect=0)
+        self.assertEqual(self.current(), "0.1.0")
+
+    def test_releases_tagged_with_and_without_v_install_and_update(self):
+        # The earlier releases are tagged vX.Y.Z, the later ones X.Y.Z: the tag X.Y.Z is asked for first.
+        old = self.adapter("0.1.0", tag="vtag", v_tag=True)
+        self.github.requests.clear()
+        self.install_running(old)
+        tags = [p.rsplit("/", 1)[1] for p, _ in self.github.requests if "/releases/tags/" in p]
+        self.assertEqual(tags[:2], ["0.1.0", "v0.1.0"])
+        new = self.adapter("0.2.0", tag="vtag")
+        self.pin(new)
+        self.github.requests.clear()
+        self.assertIn("0.1.0 -> 0.2.0", self.unchanged(lambda: self.sos(self.INSTANCE, "update", "plan", expect=0)).stdout)
+        self.assertEqual({p.rsplit("/", 1)[1] for p, _ in self.github.requests if "/releases/tags/" in p}, {"0.2.0"})
+        self.sos(self.INSTANCE, "update", "apply", expect=0)
+        self.assertEqual(self.current(), "0.2.0")
+        self.sos(self.INSTANCE, "rollback", expect=0)
         self.assertEqual(self.current(), "0.1.0")
 
     def test_the_token_is_not_sent_to_a_redirect(self):

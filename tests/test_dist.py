@@ -81,9 +81,12 @@ class Version(unittest.TestCase):
         self.assertEqual(self.version(script), "sos-adapter 0.0.0", "no release tag (a shallow clone)")
         self.git("tag", "v0.2.1")
         self.git("commit", "-q", "--allow-empty", "-m", "fix: b")
-        self.assertEqual(self.version(script), "sos-adapter 0.2.1")
+        self.assertEqual(self.version(script), "sos-adapter 0.2.1", "a release tagged as the earlier ones, with v")
+        self.git("tag", "0.2.2")
+        self.git("commit", "-q", "--allow-empty", "-m", "fix: c")
+        self.assertEqual(self.version(script), "sos-adapter 0.2.2", "a release tagged without v")
         module = dist.cli_module(os.path.join(self.tmp, "sos-adapter"))
-        self.assertTrue(module.cli_compatible({"compatibility": {"cli": {"min": "0.2.0", "below": "1.0.0"}}}))
+        self.assertTrue(module.cli_compatible({"compatibility": {"cli": {"min": "0.2.2", "below": "1.0.0"}}}))
         self.assertFalse(module.cli_compatible({"compatibility": {"cli": {"min": "0.3.0", "below": "1.0.0"}}}))
         # The package's stamped version wins, also inside a repository with tags.
         self.assertEqual(self.version(dist.stamp(script, "0.3.0")), "sos-adapter 0.3.0")
@@ -93,7 +96,8 @@ class Version(unittest.TestCase):
         os.makedirs(origin)
         with open(os.path.join(origin, "sos-adapter"), "w") as handle:
             handle.write(read(CLI))
-        for n, (subject, tag) in enumerate((("feat: a", "v0.2.0"), ("fix: b", "v0.2.1"), ("fix: c", None))):
+        for n, (subject, tag) in enumerate((("feat: a", "v0.2.0"), ("fix: b", "v0.2.1"), ("fix: c", "0.2.2"),
+                                            ("fix: d", None))):
             env = dict(self.env, GIT_COMMITTER_DATE="2026-12-0%d 12:00:00 +0000" % (n + 1))
             run = ["git", "-C", origin, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
                    "-c", "commit.gpgsign=false"]
@@ -115,7 +119,7 @@ class Version(unittest.TestCase):
         self.assertEqual(version(), "sos-adapter 0.0.0", "no tags in a shallow clone")
         subprocess.run(["git", "-C", clone, "fetch", "-q", "--tags"], check=True, env=self.env,
                        stderr=subprocess.DEVNULL)
-        self.assertEqual(version(), "sos-adapter 0.2.1")
+        self.assertEqual(version(), "sos-adapter 0.2.2")
         module = dist.cli_module(script)
         self.assertTrue(module.cli_compatible({"compatibility": {"cli": {"min": "0.2.0", "below": "1.0.0"}}}))
 

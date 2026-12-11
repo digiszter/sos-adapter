@@ -41,6 +41,10 @@ class Failed(Exception):
     pass
 
 
+class NotFound(Failed):
+    pass
+
+
 def get(url, accept):
     request = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "check-hosts",
                                                    "X-GitHub-Api-Version": "2022-11-28"})
@@ -51,18 +55,26 @@ def get(url, accept):
         with urllib.request.urlopen(request, timeout=60) as response:
             return response.read()
     except urllib.error.HTTPError as exc:
-        raise Failed("%s: HTTP %d%s" % (url, exc.code, " (not found, or not readable without GH_TOKEN)"
-                                        if exc.code in (401, 403, 404) else ""))
+        if exc.code in (401, 403, 404):
+            raise NotFound("%s: HTTP %d (not found, or not readable without GH_TOKEN)" % (url, exc.code))
+        raise Failed("%s: HTTP %d" % (url, exc.code))
     except (urllib.error.URLError, OSError) as exc:
         raise Failed("%s: %s" % (url, getattr(exc, "reason", exc)))
 
 
+def release_json(repository, version):
+    """The release of version: its tag X.Y.Z, or vX.Y.Z as the earlier releases are tagged."""
+    try:
+        return get("%s/repos/%s/releases/tags/%s" % (API, repository, version), "application/vnd.github+json")
+    except NotFound:
+        return get("%s/repos/%s/releases/tags/v%s" % (API, repository, version), "application/vnd.github+json")
+
+
 def cli_release(repository, version, digest, work):
     """The pinned CLI release verified (signature of SHA256SUMS, the pinned digest) and unpacked: its script."""
-    release = json.loads(get("%s/repos/%s/releases/tags/v%s" % (API, repository, version),
-                             "application/vnd.github+json").decode())
+    release = json.loads(release_json(repository, version).decode())
     if release.get("draft"):
-        raise Failed("release v%s of %s is a draft" % (version, repository))
+        raise Failed("release %s of %s is a draft" % (release.get("tag_name") or version, repository))
     assets = {a["name"]: a for a in release.get("assets", [])}
 
     def asset(name):

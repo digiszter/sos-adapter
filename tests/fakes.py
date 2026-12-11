@@ -84,7 +84,8 @@ def cli_release(out, version, key):
 
 
 class FakeGitHub:
-    """GitHub's release API on the loopback: releases/tags/v<V>, releases/assets/<id> (a redirect to the file)."""
+    """GitHub's release API on the loopback: releases/tags/<tag> (the tag <V>, or v<V> as the earlier releases are
+    tagged), releases/assets/<id> (a redirect to the file)."""
 
     def __init__(self):
         self.releases = {}
@@ -98,7 +99,7 @@ class FakeGitHub:
 
             def do_GET(self):
                 server.requests.append((self.path, self.headers.get("Authorization")))
-                match = re.match(r"^/repos/([^/]+/[^/]+)/releases/tags/v([0-9.]+)$", self.path)
+                match = re.match(r"^/repos/([^/]+/[^/]+)/releases/tags/([^/]+)$", self.path)
                 if match and (match.group(1), match.group(2)) in server.releases:
                     return self.send(200, json.dumps(server.releases[(match.group(1), match.group(2))]).encode(),
                                      "application/json")
@@ -129,8 +130,9 @@ class FakeGitHub:
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
-    def publish(self, repository, version, directory, draft=False, digests=None):
-        """Every file of directory as an asset of release v<version>; GitHub's digest per asset, or digests[name]."""
+    def publish(self, repository, version, directory, draft=False, digests=None, v_tag=False):
+        """Every file of directory as an asset of the release tagged <version> (v<version> with v_tag, as the earlier
+        releases are tagged); GitHub's digest per asset, or digests[name]."""
         assets = []
         for name in sorted(os.listdir(directory)):
             asset_id = len(self.assets) + 1
@@ -139,8 +141,9 @@ class FakeGitHub:
             with open(path, "rb") as handle:
                 digest = "sha256:" + hashlib.sha256(handle.read()).hexdigest()
             assets.append({"id": asset_id, "name": name, "digest": (digests or {}).get(name, digest)})
-        self.releases[(repository, version)] = {"tag_name": "v" + version, "draft": draft, "prerelease": False,
-                                                "published_at": "2026-11-30T00:00:00Z", "assets": assets}
+        tag = ("v" if v_tag else "") + version
+        self.releases[(repository, tag)] = {"tag_name": tag, "draft": draft, "prerelease": False,
+                                            "published_at": "2026-11-30T00:00:00Z", "assets": assets}
 
     def close(self):
         self.httpd.shutdown()
@@ -208,12 +211,12 @@ class HostCase(unittest.TestCase):
         self.pins = {"cli": self.cli("0.1.0"), "instances": {}}
 
     # Releases (built once per class and version).
-    def cli(self, version):
+    def cli(self, version, v_tag=False):
         key = ("cli", version)
         if key not in self.built:
             out = os.path.join(self.keys_dir, "cli-" + version)
             digest = cli_release(out, version, self.key)
-            self.github.publish("digiszter/sos-adapter", version, out)
+            self.github.publish("digiszter/sos-adapter", version, out, v_tag=v_tag)
             self.built[key] = {"repository": "digiszter/sos-adapter", "version": version, "digest": digest, "dir": out}
         return self.built[key]
 

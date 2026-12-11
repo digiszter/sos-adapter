@@ -200,8 +200,10 @@ follows the Conventional Commits that changed them: a breaking change makes the 
 anything else the next patch. Every pull request's CI shows the release its merge would make
 (`tools/release.py plan`). After a green CI run on `main`, `release.yml` builds the package (`tools/dist.py`), signs
 `SHA256SUMS` with the release key (SSH signature, namespace `file`, principal `release@sos-adapter`, see
-`allowed_signers`), publishes the release with tag `vX.Y.Z` and verifies it. Release notes: `CHANGELOG.md` and each
-release's notes.
+`allowed_signers`), publishes the release with tag `X.Y.Z` and verifies it. Release notes: `CHANGELOG.md` and each
+release's notes. The releases up to 0.2.2 keep their tags `vX.Y.Z`: the CLI, `tools/release.py` and the hosts' check
+look for a version's tag `X.Y.Z` first, then `vX.Y.Z` (an adapter's releases likewise), and the deployment template's
+Renovate reads both as `X.Y.Z`.
 
 A checkout keeps `VERSION = "0.0.0"` in the script and runs as its newest reachable release tag (`git describe`; a
 shallow clone needs `git fetch --tags`).
@@ -209,10 +211,12 @@ shallow clone needs `git fetch --tags`).
 Verify a release:
 
 ```sh
-gh release download vX.Y.Z -R <owner>/sos-adapter -D sos-adapter-X.Y.Z && cd sos-adapter-X.Y.Z
+gh release download X.Y.Z -R <owner>/sos-adapter -D sos-adapter-X.Y.Z && cd sos-adapter-X.Y.Z
 ssh-keygen -Y verify -f allowed_signers -I release@sos-adapter -n file -s SHA256SUMS.sig < SHA256SUMS
 sha256sum --check --strict SHA256SUMS
 ```
+
+(A release up to 0.2.2: `gh release download vX.Y.Z`.)
 
 Adapter repositories sign their releases the same way with their own key and principal (`release@<repository>`);
 `tools/dist.py adapter` builds and validates an adapter package.
