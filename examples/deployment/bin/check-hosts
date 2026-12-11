@@ -66,8 +66,11 @@ def release_json(repository, version):
     """The release of version: its tag X.Y.Z, or vX.Y.Z as the earlier releases are tagged."""
     try:
         return get("%s/repos/%s/releases/tags/%s" % (API, repository, version), "application/vnd.github+json")
-    except NotFound:
-        return get("%s/repos/%s/releases/tags/v%s" % (API, repository, version), "application/vnd.github+json")
+    except NotFound as exc:
+        try:
+            return get("%s/repos/%s/releases/tags/v%s" % (API, repository, version), "application/vnd.github+json")
+        except NotFound as again:
+            raise NotFound("%s; %s" % (exc, again))
 
 
 def cli_release(repository, version, digest, work):

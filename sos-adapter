@@ -683,15 +683,16 @@ class GitHub:
         return data
 
     def release(self, repository, version):
-        """The release of version: its tag X.Y.Z, or vX.Y.Z of a release made before the tags lost their v."""
-        for tag in (version, "v" + version):
-            url = "%s/repos/%s/releases/tags/%s" % (self.api, repository, tag)
+        """The release of version: its tag X.Y.Z, or vX.Y.Z as the earlier releases are tagged."""
+        url = "%s/repos/%s/releases/tags/%s" % (self.api, repository, version)
+        try:
+            raw = self.get(url, "application/vnd.github+json", MAX_JSON, repository)
+        except NotFound as exc:
+            url = "%s/repos/%s/releases/tags/v%s" % (self.api, repository, version)
             try:
                 raw = self.get(url, "application/vnd.github+json", MAX_JSON, repository)
-                break
-            except NotFound:
-                if tag != version:
-                    raise
+            except NotFound as again:
+                raise NotFound("%s; %s" % (exc, again))
         try:
             data = json.loads(raw.decode())
         except ValueError:
