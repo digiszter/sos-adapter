@@ -2,22 +2,25 @@
 """sos-adapter's release, derived from its release inputs (README.md, "Releases").
 
     release.py plan [--main] [--output FILE] [--notes FILE]
-        What a release would be: the last full published release vL, whether the release inputs changed since vL's
+        What a release would be: the last full published release L, whether the release inputs changed since L's
         commit, the commits that changed them and the next version they make. The target is HEAD; with --main, the
         newest commit of main's first-parent line whose push CI succeeded. A pull request's plan fails on a commit that
         changes a release input without a Conventional Commits subject. --output: key=value lines (release, version,
         sha, last); --notes: the release notes.
     release.py publish DIST VERSION SHA NOTES
-        Publish DIST's package, SHA256SUMS and SHA256SUMS.sig as vVERSION of commit SHA: a draft with the assets
-        first, then the release, which creates the tag. Again on the same content: nothing to do.
+        Publish DIST's package, SHA256SUMS and SHA256SUMS.sig as VERSION of commit SHA: a draft with the assets
+        first, then the release, which creates the tag VERSION. Again on the same content: nothing to do.
     release.py verify VERSION
-        Download vVERSION's assets and check them: complete, the tag on the release's commit, the signature against
-        that commit's allowed_signers, the digests.
+        Download VERSION's assets (the tag VERSION, or vVERSION of an earlier release) and check them: complete, the
+        tag on the release's commit, the signature against that commit's allowed_signers, the digests.
 
 Release inputs, the only paths that make a release: INPUTS (the script without its version line, the schemas, the
 licence, the packaging). Documentation, tests, examples, CI and the CI's dependencies make none. Nothing here writes a
 version or a changelog into the checkout: the build stamps the version into the package, and the notes are the
 release's changelog.
+
+Tags: a release is tagged X.Y.Z; the earlier releases keep their tags vX.Y.Z, which count the same (the last release,
+a version that is never reused).
 
 GitHub: GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN (or GITHUB_TOKEN). Standard library only; it runs on the runner's
 Python (release.yml, the pull request's check).
@@ -42,7 +45,7 @@ SUBJECT = re.compile(r"^(?P<type>[a-z]+)(?:\([^()\n]*\))?(?P<bang>!)?: \S")
 TYPES = ("feat", "fix", "perf", "refactor", "revert", "build", "chore", "ci", "docs", "style", "test")
 BUMPS = ("patch", "minor", "major")
 CI_WORKFLOW = "ci.yml"
-TAG = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+TAG = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)$")
 
 
 class Failed(Exception):
@@ -187,13 +190,18 @@ def tag_commit(tag):
     return obj["sha"]
 
 
+def tags_of(version):
+    """The tags of a version: X.Y.Z, and vX.Y.Z as the earlier releases are tagged."""
+    return (version, "v" + version)
+
+
 def asset_names(version):
     return sorted(("sos-adapter-%s.tar.gz" % version, "SHA256SUMS", "SHA256SUMS.sig"))
 
 
 def last_release():
-    """The highest published release vX.Y.Z: (version, commit), or None. An incomplete one fails: it is published and
-    cannot be repaired, so the next release must not build on it unnoticed."""
+    """The highest published release X.Y.Z or vX.Y.Z: (version, commit, tag), or None. An incomplete one fails: it is
+    published and cannot be repaired, so the next release must not build on it unnoticed."""
     published = []
     for item in releases():
         match = TAG.match(item.get("tag_name") or "")
@@ -204,11 +212,11 @@ def last_release():
     version, item = max(published, key=lambda pair: pair[0])
     names = sorted(a["name"] for a in item.get("assets", []) if a.get("state", "uploaded") == "uploaded")
     if names != asset_names(text(version)):
-        raise Failed("v%s is published but incomplete (%s): a person decides" % (text(version), ", ".join(names)))
-    commit = tag_commit("v" + text(version))
+        raise Failed("%s is published but incomplete (%s): a person decides" % (item["tag_name"], ", ".join(names)))
+    commit = tag_commit(item["tag_name"])
     if commit is None:
-        raise Failed("v%s is published without its tag" % text(version))
-    return version, commit
+        raise Failed("%s is published without its tag" % item["tag_name"])
+    return version, commit, item["tag_name"]
 
 
 def ci_succeeded(sha):
@@ -225,9 +233,10 @@ def plan(main=False):
     base = last[1] if last else None
     head = git("rev-parse", "HEAD").strip()
     out = {"release": False, "last": text(last[0]) if last else None, "sha": head, "commits": [], "problems": []}
+    tag = last[2] if last else None
     if base and subprocess.run(["git", "-C", HERE, "cat-file", "-e", base + "^{commit}"],
                                stderr=subprocess.DEVNULL).returncode != 0:
-        raise Failed("v%s's commit %s is not in this clone (fetch-depth: 0)" % (out["last"], base))
+        raise Failed("%s's commit %s is not in this clone (fetch-depth: 0)" % (tag, base))
     if main:
         # Main's newest commit whose push CI passed: a run that started for an older commit releases everything
         # that is green by now, so a run GitHub cancels while it waits loses nothing.
@@ -235,21 +244,21 @@ def plan(main=False):
         line = git("rev-list", "--first-parent", "--max-count=100", span).split()
         green = next((sha for sha in line if ci_succeeded(sha)), None)
         if green is None:
-            out["reason"] = "no commit after v%s has a successful CI run" % out["last"] if line else \
-                "main is v%s's commit" % out["last"]
+            out["reason"] = "no commit after %s has a successful CI run" % tag if line else \
+                "main is %s's commit" % tag
             out["version"] = out["last"]
             return out
         out["sha"] = green
     target = out["sha"]
     if base and not is_ancestor(base, target):
         if is_ancestor(target, base):
-            out["reason"] = "%s is contained in v%s" % (target[:12], out["last"])
+            out["reason"] = "%s is contained in %s" % (target[:12], tag)
             out["version"] = out["last"]
             return out
-        raise Failed("%s is not a descendant of v%s's commit %s" % (target, out["last"], base))
+        raise Failed("%s is not a descendant of %s's commit %s" % (target, tag, base))
     out["inputs"] = inputs_digest(target)
     if base and inputs_digest(base) == out["inputs"]:
-        out["reason"] = "the release inputs are the same as v%s's" % out["last"]
+        out["reason"] = "the release inputs are the same as %s's" % tag
         out["version"] = out["last"]
         return out
     level = -1
@@ -263,10 +272,10 @@ def plan(main=False):
         out["commits"].append((sha, subject, bump))
     if level < 0:
         out["problems"].append("the release inputs changed, but no commit after %s changes them itself"
-                               % ("v" + out["last"] if last else "the start"))
+                               % (tag or "the start"))
     bump = BUMPS[max(level, 0)]
     out.update(release=True, bump=bump, version=text(next_version(last[0] if last else (0, 0, 0), bump)),
-               reason="the release inputs changed since %s" % ("v" + out["last"] if last else "the start"))
+               reason="the release inputs changed since %s" % (tag or "the start"))
     return out
 
 
@@ -320,7 +329,7 @@ def same_assets(release, files):
 
 
 def publish(dist, version, sha, notes_path):
-    tag = "v" + version
+    tag = version
     files = local_assets(dist, version)
     with open(notes_path) as handle:
         body = handle.read()
@@ -330,6 +339,8 @@ def publish(dist, version, sha, notes_path):
             api("DELETE", "/releases/%d" % item["id"], ok=(204,))
             print("deleted the unpublished draft %s (id %d)" % (item["tag_name"], item["id"]))
             continue
+        if item.get("tag_name") == "v" + version:
+            raise Failed("%s is published as v%s: a version is never reused" % (version, version))
         if item.get("tag_name") == tag:
             # Published releases are never changed: the same content again is done, any other is refused.
             if tag_commit(tag) == sha and same_assets(item, files):
@@ -339,6 +350,8 @@ def publish(dist, version, sha, notes_path):
     existing = tag_commit(tag)
     if existing not in (None, sha):
         raise Failed("the tag %s points to %s, not to %s: a version is never reused" % (tag, existing, sha))
+    if tag_commit("v" + version) is not None:
+        raise Failed("the tag v%s exists: a version is never reused" % version)
     _, draft = api("POST", "/releases", {"tag_name": tag, "target_commitish": sha, "name": "sos-adapter " + version,
                                          "body": body, "draft": True}, ok=(201,))
     upload = draft["upload_url"].split("{", 1)[0]
@@ -355,8 +368,12 @@ def publish(dist, version, sha, notes_path):
 
 
 def verify(version):
-    tag = "v" + version
-    _, item = api("GET", "/releases/tags/" + tag)
+    for tag in tags_of(version):
+        code, item = api("GET", "/releases/tags/" + tag, ok=(200, 404))
+        if code == 200:
+            break
+    else:
+        raise Failed("no release of %s (tag %s)" % (version, " or ".join(tags_of(version))))
     names = sorted(a["name"] for a in item.get("assets", []))
     if item.get("draft") or names != asset_names(version):
         raise Failed("%s is not a complete published release: %s" % (tag, ", ".join(names)))

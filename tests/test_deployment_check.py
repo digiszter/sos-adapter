@@ -49,6 +49,16 @@ class CheckHosts(HostCase):
         self.assertIn("digest verified, adapter.yaml valid", out)
         self.assertIn("2 host file(s), all passed", out)
 
+    def test_releases_tagged_with_and_without_v_pass(self):
+        # sos-adapter's releases up to 0.2.2 and an adapter's earlier ones are tagged vX.Y.Z, the later ones X.Y.Z.
+        self.host("trial", cli=self.cli("0.2.2", v_tag=True), instances=self.instance(self.good))
+        self.host("lab", instances=self.instance(self.adapter("0.9.0", tag="vtag", v_tag=True)))
+        out = self.check(0)
+        self.assertIn("sos-adapter digiszter/sos-adapter 0.2.2", out)
+        self.assertIn("digest verified, adapter.yaml valid", out)
+        self.assertIn("2 host file(s), all passed", out)
+        self.assertIn("/releases/tags/v0.2.2", [p[-len("/releases/tags/v0.2.2"):] for p, _ in self.github.requests])
+
     def test_a_digest_of_another_version_is_red(self):
         other = self.adapter("1.0.1")
         self.host("trial", instances=self.instance(self.good, digest=other["digest"]))

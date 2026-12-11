@@ -58,21 +58,22 @@ AUTO_HISTORY = 20                    # runs kept in the automatic update's state
 
 
 def checkout_version():
-    """The version of a checkout of this repository: its newest reachable release tag vX.Y.Z (git describe). A shallow
-    clone, whose history ends before that tag, takes the newest release tag not younger than its commit (once it has
-    the tags: git fetch --tags). 0.0.0 where git, the repository or the tags are missing."""
+    """The version of a checkout of this repository: its newest reachable release tag X.Y.Z, or vX.Y.Z as the earlier
+    releases are tagged (git describe). A shallow clone, whose history ends before that tag, takes the newest release
+    tag not younger than its commit (once it has the tags: git fetch --tags). 0.0.0 where git, the repository or the
+    tags are missing."""
     here = os.path.dirname(os.path.realpath(__file__))
 
     def git(*args):
         return subprocess.run(["git", "-c", "safe.directory=" + here, "-C", here] + list(args), stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, universal_newlines=True, check=True).stdout.strip()
 
-    release = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+    release = re.compile(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)$")
     try:
         if os.path.realpath(git("rev-parse", "--show-toplevel")) != here:
             return "0.0.0"
         try:
-            match = release.match(git("describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"))
+            match = release.match(git("describe", "--tags", "--abbrev=0", "--match", "[0-9]*", "--match", "v[0-9]*"))
             if match:
                 return "%s.%s.%s" % match.groups()
         except subprocess.CalledProcessError:
@@ -80,7 +81,7 @@ def checkout_version():
         head = int(git("log", "-1", "--format=%ct", "HEAD"))
         found = []
         for line in git("for-each-ref", "--format=%(refname:strip=2) %(*committerdate:unix)%(committerdate:unix)",
-                        "refs/tags/v*").splitlines():
+                        "refs/tags/[0-9]*", "refs/tags/v*").splitlines():
             name, _, when = line.partition(" ")
             match = release.match(name)
             if match and when.strip() and int(when) <= head:
@@ -107,6 +108,10 @@ POLL = 0.5
 
 class Refused(Exception):
     """A refusal: the message says why, nothing was changed unless it says otherwise."""
+
+
+class NotFound(Refused):
+    """GitHub has no such file, or the download token cannot read it."""
 
 
 class Busy(Refused):
@@ -669,7 +674,7 @@ class GitHub:
                 data = response.read(limit + 1)
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403, 404):
-                raise Refused("%s: not found, or the download token cannot read it (HTTP %d)" % (url, exc.code))
+                raise NotFound("%s: not found, or the download token cannot read it (HTTP %d)" % (url, exc.code))
             raise Refused("%s: HTTP %d" % (url, exc.code))
         except (urllib.error.URLError, OSError) as exc:
             raise Refused("%s: %s" % (url, getattr(exc, "reason", exc)))
@@ -678,13 +683,22 @@ class GitHub:
         return data
 
     def release(self, repository, version):
-        url = "%s/repos/%s/releases/tags/v%s" % (self.api, repository, version)
+        """The release of version: its tag X.Y.Z, or vX.Y.Z as the earlier releases are tagged."""
+        url = "%s/repos/%s/releases/tags/%s" % (self.api, repository, version)
         try:
-            data = json.loads(self.get(url, "application/vnd.github+json", MAX_JSON, repository).decode())
+            raw = self.get(url, "application/vnd.github+json", MAX_JSON, repository)
+        except NotFound as exc:
+            url = "%s/repos/%s/releases/tags/v%s" % (self.api, repository, version)
+            try:
+                raw = self.get(url, "application/vnd.github+json", MAX_JSON, repository)
+            except NotFound as again:
+                raise NotFound("%s; %s" % (exc, again))
+        try:
+            data = json.loads(raw.decode())
         except ValueError:
             raise Refused("%s: not JSON" % url)
         if data.get("draft"):
-            raise Refused("release v%s of %s is a draft" % (version, repository))
+            raise Refused("release %s of %s is a draft" % (data.get("tag_name") or version, repository))
         return data
 
     def asset(self, repository, release, name, limit):

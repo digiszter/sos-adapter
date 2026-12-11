@@ -285,8 +285,8 @@ class Release(unittest.TestCase):
         sha = self.commit("fix: refuse an empty window", self.edit("sos-adapter", "print(", "print('fixed', "))
         values = self.run_release()
         self.assertEqual((values["release"], values["version"], values["sha"]), ("yes", "0.1.1", sha))
-        self.assertEqual(self.github.tags["v0.1.1"], sha)
-        item = self.github.published("v0.1.1")
+        self.assertEqual(self.github.tags["0.1.1"], sha)
+        item = self.github.published("0.1.1")
         self.assertTrue(item["immutable"])
         self.assertIn("- fix: refuse an empty window (%s)" % sha[:12], item["body"])
         self.assertIn(release.inputs_digest(sha), item["body"])
@@ -370,23 +370,23 @@ class Release(unittest.TestCase):
         second = self.commit("feat: b", self.edit("LICENSE", "licence", "licence b"))
         values = self.run_release()
         self.assertEqual((values["version"], values["sha"]), ("0.2.0", second))
-        body = self.github.published("v0.2.0")["body"]
+        body = self.github.published("0.2.0")["body"]
         self.assertIn("fix: a (%s)" % first[:12], body)
         self.assertIn("feat: b (%s)" % second[:12], body)
         # A run that waited, and a re-run of the first push's run: nothing more to release, nothing replaced.
         self.assertEqual(self.run_release()["release"], "no")
         self.git("checkout", "-q", "--detach", first)
-        self.assertIn("is contained in v0.2.0", self.plan()[1])
+        self.assertIn("is contained in 0.2.0", self.plan()[1])
         self.git("checkout", "-q", "main")
-        self.assertEqual(sorted(self.published()), ["v0.1.0", "v0.2.0"])
+        self.assertEqual(sorted(self.published()), ["0.2.0", "v0.1.0"])
 
     def test_a_merge_whose_ci_is_still_running_is_released_by_the_next_run(self):
         first = self.commit("fix: a", self.edit("sos-adapter", "print(", "print(1, "))
         second = self.commit("fix: b", self.edit("sos-adapter", "print(", "print(2, "), green=False)
-        self.assertEqual((self.run_release()["sha"], self.published()["v0.1.1"][0]), (first, first))
+        self.assertEqual((self.run_release()["sha"], self.published()["0.1.1"][0]), (first, first))
         self.github.green.add(second)
         self.assertEqual(self.run_release()["version"], "0.1.2")
-        self.assertEqual(self.published()["v0.1.2"][0], second)
+        self.assertEqual(self.published()["0.1.2"][0], second)
 
     def test_a_red_main_releases_nothing_until_it_is_green(self):
         self.commit("fix: a", self.edit("sos-adapter", "print(", "print(1, "), green=False)
@@ -405,14 +405,14 @@ class Release(unittest.TestCase):
         built = self.dist("0.1.1", sha)
         self.assertEqual(self.cli("publish", built, "0.1.1", sha, notes_path), 1)
         self.assertIn("the upload broke off", self.last_error)
-        self.assertEqual([(r["draft"], len(r["assets"])) for r in self.github.releases if r["tag_name"] == "v0.1.1"],
+        self.assertEqual([(r["draft"], len(r["assets"])) for r in self.github.releases if r["tag_name"] == "0.1.1"],
                          [(True, 1)])
-        self.assertNotIn("v0.1.1", self.github.tags)
+        self.assertNotIn("0.1.1", self.github.tags)
         # A draft of another version that an older run left behind goes too.
         self.github.releases.append({"id": 99, "tag_name": "v0.2.0", "draft": True, "assets": []})
         self.assertEqual(self.run_release()["version"], "0.1.1")
         self.assertEqual([(r["tag_name"], r["draft"], len(r["assets"])) for r in self.github.releases],
-                         [("v0.1.0", False, 3), ("v0.1.1", False, 3)])
+                         [("v0.1.0", False, 3), ("0.1.1", False, 3)])
         # Stopped after publishing, before the check: the re-run finds nothing to release and checks it.
         self.assertEqual(self.cli("publish", built, "0.1.1", sha, notes_path), 0, "the same content again")
         self.assertEqual(self.run_release()["release"], "no")
@@ -421,7 +421,7 @@ class Release(unittest.TestCase):
         self.github.no_digests = True
         sha = self.commit("fix: a", self.edit("sos-adapter", "print(", "print(1, "))
         self.assertEqual(self.run_release()["version"], "0.1.1")
-        self.assertEqual(self.github.tags["v0.1.1"], sha)
+        self.assertEqual(self.github.tags["0.1.1"], sha)
 
     def test_a_published_version_tag_or_package_is_never_replaced(self):
         sha = self.commit("fix: a", self.edit("sos-adapter", "print(", "print(1, "))
@@ -432,15 +432,23 @@ class Release(unittest.TestCase):
         with open(notes, "w") as handle:
             handle.write("## 0.1.1\n")
         self.assertEqual(self.cli("publish", other, "0.1.1", sha, notes), 1)
-        self.assertIn("v0.1.1 is published with other content: a published version is never replaced", self.last_error)
+        self.assertIn("0.1.1 is published with other content: a published version is never replaced", self.last_error)
         later = self.commit("fix: b", self.edit("sos-adapter", "print(", "print(2, "))
         self.assertEqual(self.cli("publish", self.dist("0.1.1", later), "0.1.1", later, notes), 1)
         self.assertEqual(self.published(), before)
-        # A tag of the next version made by hand elsewhere: refused, not moved, nothing published.
-        self.github.tags["v0.1.2"] = self.first
+        # A tag of the next version made by hand elsewhere, in either form: refused, not moved, nothing published.
+        self.github.tags["0.1.2"] = self.first
         self.assertEqual(self.cli("publish", self.dist("0.1.2", later), "0.1.2", later, notes), 1)
-        self.assertIn("the tag v0.1.2 points to %s, not to %s" % (self.first, later), self.last_error)
-        self.assertEqual(self.github.published("v0.1.2"), None)
+        self.assertIn("the tag 0.1.2 points to %s, not to %s" % (self.first, later), self.last_error)
+        del self.github.tags["0.1.2"]
+        self.github.tags["v0.1.2"] = later
+        self.assertEqual(self.cli("publish", self.dist("0.1.2", later), "0.1.2", later, notes), 1)
+        self.assertIn("the tag v0.1.2 exists: a version is never reused", self.last_error)
+        self.assertEqual(self.github.published("0.1.2"), None)
+        # A version released as the earlier releases are tagged, with v, is never released again without it.
+        self.assertEqual(self.cli("publish", self.dist("0.1.0", later), "0.1.0", later, notes), 1)
+        self.assertIn("0.1.0 is published as v0.1.0: a version is never reused", self.last_error)
+        self.assertEqual(self.published(), before)
 
     def test_verify_refuses_a_release_that_does_not_match_its_signed_sums(self):
         sha = self.commit("fix: a", self.edit("sos-adapter", "print(", "print(1, "))
@@ -452,7 +460,7 @@ class Release(unittest.TestCase):
         self.assertIn("SHA256SUMS does not list exactly the package's digest", self.last_error)
         os.remove(os.path.join(self.repo, "allowed_signers"))
         self.commit("chore: drop the trust anchor")
-        self.github.seed("v0.1.2", self.git("rev-parse", "HEAD"), self.dist("0.1.2", sha))
+        self.github.seed("0.1.2", self.git("rev-parse", "HEAD"), self.dist("0.1.2", sha))
         self.assertEqual(self.cli("verify", "0.1.2"), 1)
 
 

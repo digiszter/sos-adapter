@@ -37,7 +37,7 @@
   "$defs": {
     "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
     "pin": {
-      "description": "A release pin: the GitHub repository, the version (its tag is v<version>) and the sha256 of its package (the .tar.gz named in its signed SHA256SUMS). Renovate moves the version and the digest together.",
+      "description": "A release pin: the GitHub repository, the version (its tag is <version>, or v<version> as the earlier releases are tagged) and the sha256 of its package (the .tar.gz named in its signed SHA256SUMS). Renovate moves the version and the digest together.",
       "type": "object",
       "additionalProperties": false,
       "required": ["repository", "version", "digest"],
