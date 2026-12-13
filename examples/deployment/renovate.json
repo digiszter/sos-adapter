@@ -121,14 +121,16 @@
       "minimumReleaseAge": "0 days"
     },
     {
-      "description": "The workflows' actions: non-major updates in one pull request, merged once the check passes; a major one waits for a person.",
+      "description": "The workflows' actions: non-major updates in one pull request, merged once the check passes, rebased only on a conflict (by default every merge on main would restart its check); a major one waits for a person.",
       "matchManagers": [
         "github-actions"
       ],
       "groupName": "workflow actions",
       "groupSlug": "actions",
       "automerge": true,
-      "automergeType": "pr"
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "rebaseWhen": "conflicted"
     },
     {
       "matchManagers": [
