@@ -36,9 +36,10 @@ rollout.json              the first rollout stage's approvals (below)
    The Renovate app needs, besides Contents, Pull requests, Workflows, Issues and Commit statuses (read and write),
    **Checks: read** (a permission of the app itself, set once by its owner in the app's settings and accepted on the
    organisation's installation, not a repository setting): Renovate merges a pull request only once it sees the check
-   green, and without that permission it sees no check at all, so nothing merges and no layer pull request opens (the run warns). The repository's "Allow
-   auto-merge" and required checks are not used (a private repository on the Free plan has no required checks):
-   Renovate itself merges, with the app's token.
+   green, and without that permission it sees no check at all, so nothing merges and no layer pull request opens
+   (Renovate itself reports no error; the run warns). The repository's "Allow auto-merge" and required
+   checks are not used (a private repository on the Free plan has no required checks): Renovate itself merges, with the
+   app's token.
 6. The topic `renovate-own-run` (the repository's About → Topics, or `gh repo edit OWNER/REPOSITORY --add-topic
    renovate-own-run`), always: it leaves this repository out of the organisation-wide Renovate run, so this
    repository's only run is its own (`renovate.yml`). That run leaves out,
@@ -54,10 +55,12 @@ rollout.json              the first rollout stage's approvals (below)
 ## The check
 
 `check.yml` runs on every pull request, on `main` and on every push to a School OS layer branch
-(`renovate/school-os-*`, below), each job only when its files change; a job that cannot run (a missing variable or
-token) is red, never green.
+(`renovate/school-os-*`, below), each job only when its own files change (both on a manual run and when `check.yml`
+changes): a change of the documents alone runs neither. A job that cannot run (a missing variable or token) is red,
+never green. It checks only what this repository holds, the pins and the layer; the core's and the components' own
+tests are their repositories' matter.
 
-- **hosts** (`hosts/`, `trust/`): `bin/check-hosts` takes every host file as its host will: the file's pinned
+- **hosts** (`hosts/`, `trust/`, `bin/check-hosts`): every host file is taken as its host will: the file's pinned
   sos-adapter release is downloaded and verified (the signature of `SHA256SUMS` against `trust/`, the pinned digest),
   and that CLI's own read-only commands run on a scratch root: `manifest validate`, `self update plan` and
   `<instance> update plan` for every instance (the release, its signature and digest, `adapter.yaml`, the CLI range
@@ -80,6 +83,11 @@ A private repository on the Free plan has no required checks: the check is Renov
 person's own merge is not held back by it; the hosts' own checks and the deploy's `fetch` remain the last gates.
 
 ## Updates
+
+In short: every morning's Renovate run (or one started by hand) proposes the new releases, a proposal starts only the
+check jobs its files need, and a Renovate run that finds them green merges it, without a person. That holds for the
+hosts' pins, the layer's modules and the actions' non-major updates. A person is needed for a red check or a failed
+lock, a major action update, the approval in `rollout.json` and every pull request Renovate did not open. The details:
 
 `renovate.yml` runs Renovate on this repository every morning (`renovate.json`). Every own package's pull request
 merges itself once its check is green: Renovate's own merge, on one of its runs (no person, no GitHub auto-merge). A red
@@ -106,7 +114,8 @@ check, or no finished check, keeps it open; Renovate's own statuses never count 
     fails, as above). Do not use a layer pull request's rebase box: the morning's run does that.
   - A newer release gets a branch of its own, and Renovate closes the earlier version's pull request ("autoclosed"),
     even when the newer one's lock fails.
-- the workflows' actions: non-major updates merge themselves once the check passes; the runner image is raised by hand.
+- the workflows' actions: the non-major updates in one pull request, merged the same way once the check passes; a major
+  one waits for a person, and the runner image is raised by hand.
 
 A pull request is rebased only when it conflicts: a merge on another host does not change a host's check, and a layer
 branch made on an older layer is made again by the morning's run (above). Two pins of the same host (the CLI and an
