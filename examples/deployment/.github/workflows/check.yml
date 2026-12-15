@@ -110,8 +110,8 @@ jobs:
         with:
           app-id: ${{ vars.SOS_READ_APP_ID }}
           private-key: ${{ secrets.SOS_READ_APP_PRIVATE_KEY }}
-          owner: sitya
-          repositories: digiszter
+          owner: digiszter
+          repositories: school-os
           permission-contents: read
       - name: the Renovate app's token (the modules)
         id: modules
@@ -128,7 +128,7 @@ jobs:
         run: |
           core="$RUNNER_TEMP/school-os"
           git -c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$CORE_TOKEN" | base64 -w0)" \
-              clone -q --depth 1 --branch main https://github.com/sitya/digiszter.git "$core"
+              clone -q --depth 1 --branch main https://github.com/digiszter/school-os.git "$core"
           echo "School OS main: $(git -C "$core" rev-parse HEAD); PHP $(php -r 'echo PHP_VERSION;'), $(composer --version 2>/dev/null)"
           # the modules' git URLs (the server reads them with its own key) with the app's token, for git only (Composer's
           # git clones inherit it)

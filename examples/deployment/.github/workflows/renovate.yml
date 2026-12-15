@@ -48,8 +48,8 @@ jobs:
         with:
           app-id: ${{ vars.SOS_READ_APP_ID }}
           private-key: ${{ secrets.SOS_READ_APP_PRIVATE_KEY }}
-          owner: sitya
-          repositories: digiszter
+          owner: digiszter
+          repositories: school-os
           permission-contents: read
       - name: the School OS checkout the layer is locked on
         if: steps.core.outputs.token != ''
@@ -58,7 +58,7 @@ jobs:
           CORE_TOKEN: ${{ steps.core.outputs.token }}
         run: |
           git -c "http.extraHeader=Authorization: Basic $(printf 'x-access-token:%s' "$CORE_TOKEN" | base64 -w0)" \
-              clone -q --depth 1 --branch main https://github.com/sitya/digiszter.git "$RUNNER_TEMP/school-os"
+              clone -q --depth 1 --branch main https://github.com/digiszter/school-os.git "$RUNNER_TEMP/school-os"
           echo "School OS: $(git -C "$RUNNER_TEMP/school-os" rev-parse HEAD)"
       - name: renovate
         env:
